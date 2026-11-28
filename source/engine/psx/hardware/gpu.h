@@ -5,9 +5,38 @@
 extern "C" {
 #endif
 
+typedef struct {
+    unsigned long tex_page_x_base_by_64   : 4;
+    unsigned long tex_page_y_base_by_256  : 1;
+    unsigned long semi_transparency       : 2; // 0: average, 1: additive, 2: subtractive, 3: 25% additive
+    unsigned long tex_pagecolor_depth     : 2; // 0: 4-bit indexed, 1: 8-bit indexed, 2: 15-bit direct, 3: ???
+    unsigned long dither_enabled          : 1;
+    unsigned long draw_to_display_area    : 1;
+    unsigned long enable_mask_test        : 1; // 0: ignore mask bit, 1: only draw if bit
+    unsigned long write_mask              : 1;
+    unsigned long interlace_field         : 1;
+    unsigned long flip_horizontally       : 1; // only works on v1 GPU
+    unsigned long tex_page_y_base_by_512  : 1; // only for 2 MB VRAM
+    unsigned long res_x1                  : 2; // if res_x2 is 0,  0: 256, 1=320, 2=512, 3=640
+    unsigned long res_x2                  : 1; // 0: use res_x1, 1: width = 368
+    unsigned long res_y                   : 1; // 0: single-line (e.g. 240p), 1: double-line (e.g. 480p)
+    unsigned long is_pal                  : 1; // 0: NTSC 60 Hz, 1: PAL 50 Hz
+    unsigned long color_depth             : 1; // 0: 15-bit, 1: 24-bit
+    unsigned long interlaced              : 1;
+    unsigned long display_enabled         : 1;
+    unsigned long interrupt_request       : 1;
+    unsigned long data_request            : 1;
+    unsigned long ready_for_command       : 1;
+    unsigned long ready_for_gpu_read      : 1;
+    unsigned long ready_for_gpu_write     : 1;
+    unsigned long dma_direction           : 2;
+    unsigned long drawing_even_or_odd     : 1;
+} gpu_stat_t;
+
 // Registers
 #define GPU_GP0  (*(volatile uint32_t*)0x1F801810)
 #define GPU_GP1  (*(volatile uint32_t*)0x1F801814)
+#define GPU_STAT ((volatile gpu_stat_t*)0x1F801814)
 #define GPU_READ GPU_GP0
 
 // Command types
@@ -53,36 +82,6 @@ extern "C" {
 #define GPU_RES_512 2
 #define GPU_RES_640 3
 #define GPU_RES_368 4
-
-typedef struct {
-    unsigned long tex_page_x_base_by_64   : 4;
-    unsigned long tex_page_y_base_by_256  : 1;
-    unsigned long semi_transparency       : 2; // 0: average, 1: additive, 2: subtractive, 3: 25% additive
-    unsigned long tex_pagecolor_depth     : 2; // 0: 4-bit indexed, 1: 8-bit indexed, 2: 15-bit direct, 3: ???
-    unsigned long dither_enabled          : 1;
-    unsigned long draw_to_display_area    : 1;
-    unsigned long enable_mask_test        : 1; // 0: ignore mask bit, 1: only draw if bit
-    unsigned long write_mask              : 1;
-    unsigned long interlace_field         : 1;
-    unsigned long flip_horizontally       : 1; // only works on v1 GPU
-    unsigned long tex_page_y_base_by_512  : 1; // only for 2 MB VRAM
-    unsigned long res_x1                  : 2; // if res_x2 is 0,  0: 256, 1=320, 2=512, 3=640
-    unsigned long res_x2                  : 1; // 0: use res_x1, 1: width = 368
-    unsigned long res_y                   : 1; // 0: single-line (e.g. 240p), 1: double-line (e.g. 480p)
-    unsigned long is_pal                  : 1; // 0: NTSC 60 Hz, 1: PAL 50 Hz
-    unsigned long color_depth             : 1; // 0: 15-bit, 1: 24-bit
-    unsigned long interlaced              : 1;
-    unsigned long display_enabled         : 1;
-    unsigned long interrupt_request       : 1;
-    unsigned long data_request            : 1;
-    unsigned long ready_for_command       : 1;
-    unsigned long ready_for_vram_to_cpu   : 1;
-    unsigned long ready_for_receiving_dma : 1;
-    unsigned long dma_direction           : 2;
-    unsigned long drawing_even_or_odd     : 1;
-} gpu_stat_t;
-
-#define GPU_STAT ((volatile gpu_stat_t*)0x1F801814)
 
 typedef struct {
     unsigned char r;
