@@ -61,24 +61,7 @@ inline static void warn_if(const char* error_if_false, const int condition, cons
 #define PANIC_IF(error_if_false, condition) (panic_if(error_if_false, condition, __LINE__, __FILE__))
 
 // todo(profiling): desc: clean up profiling
-#ifdef _PC
-    #define PROFILE(name, function, timer) function
-#elif defined(_NDS)
-    #define PROFILE(name, function, timer) function
-#elif defined(_PSX)
-    #include <hwregs_c.h>
-    #ifdef _DEBUG
-        #define PROFILE(name, function, timer) { \
-            TIMER_CTRL(timer) = 0b0100000000;\
-            TIMER_VALUE(timer) = 0;\
-            function; \
-            FntPrint(-1, "%s: %i\n", name, TIMER_VALUE(timer) & 0xFFFF); \
-        } \
-
-    #else
-        #define PROFILE(name, function, timer) function
-    #endif
-#endif
+#define PROFILE(name, function, timer) function
 
 #ifdef _PSX
     #define SCRATCHPAD ((void*)0x1F800000)
