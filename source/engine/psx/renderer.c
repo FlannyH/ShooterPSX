@@ -1,4 +1,6 @@
 #include "../renderer.h"
+#include "../texture.h"
+#include "../texture_pool.h"
 #include "renderer.h"
 #include "helpers.h"
 #include "hardware/dma.h"
@@ -41,6 +43,12 @@ video_mode_t video_mode = {.bits = {
 int event_vblank = -1;
 int frame_counter = 0;
 int frames_to_blank = 2;
+
+texture_entry_t textures_level[MAX_TEXTURE_COUNT] = {0};
+texture_entry_t textures_entity[MAX_TEXTURE_COUNT] = {0};
+texture_entry_t textures_misc[MAX_TEXTURE_COUNT] = {0};
+texture_entry_t textures_weapon[MAX_TEXTURE_COUNT] = {0};
+texture_entry_t textures_persistent[MAX_TEXTURE_COUNT] = {0};
 
 void vblank_callback(void) {
     ++frame_counter;
@@ -147,10 +155,11 @@ void renderer_init(void) {
     reset_gpu();
     set_video_output(res_x, res_y, video_mode.bits.ntsc0_pal1);
     set_framebuffer(0, (gpu_vertex_t){0, 0}, (gpu_vertex_t){res_x, res_y});
-    set_framebuffer(1, (gpu_vertex_t){res_x, 0}, (gpu_vertex_t){res_x, res_y});
+    set_framebuffer(1, (gpu_vertex_t){0, res_y}, (gpu_vertex_t){res_x, res_y});
     set_enable_display(0);
     renderer_psx_clear_vram((svec2_t){0, 0}, (svec2_t){1023, 511}, (pixel32_t){0, 0, 0, 255});
     init_vsync();
+    texture_pool_init(0, 512, 0, 512);
 }
 
 void renderer_begin_frame(void) {
@@ -256,7 +265,74 @@ void renderer_debug_draw_line(vec3_t v0, vec3_t v1, pixel32_t color, const trans
 }
 
 void renderer_upload_texture(const texture_cpu_t* texture, int index, texture_category_t category) {
+    // Calculate VRAM width based on bpp
+    assert(texture != NULL);
+    uint32_t width = (uint32_t)texture->width;
+    uint32_t height = (uint32_t)texture->height;
+    if (width == 0) width = 256;
+    if (height == 0) height = 256;
+    if (texture->bits_per_pixel == 8) width /= 2;
+    else if (texture->bits_per_pixel == 4) width /= 4;
 
+    // Allocate texture and palette in VRAM
+    int texture_id = texture_pool_alloc(0, width, height);
+#ifdef _DEBUG
+    if (texture_id < 0) {
+        printf("[ERROR] Failed to allocate %i bit texture with index %i and resolution (%ix%i)\n", texture->bits_per_pixel, index, texture->width ? texture->width : 256, height);
+        return;
+    }
+#endif
+    int palette_id = texture_pool_alloc(0, (1 << texture->bits_per_pixel), texture->palette_count);
+#ifdef _DEBUG
+    if (palette_id < 0) {
+        printf("[ERROR] Failed to allocate palette\n");
+        return;
+    }
+#endif
+
+    // Upload texture pixels to VRAM
+    const rect_t texture_rect = texture_pool_rect(0, texture_id);
+    const rect_t palette_rect = texture_pool_rect(0, palette_id);
+    LoadImage((RECT*)&texture_rect, (uint32_t*)texture->data);
+    LoadImage((RECT*)&palette_rect, (uint32_t*)texture->palette);
+    DrawSync(0);
+
+    // Calculate texture metadata
+    /*if (texture->bits_per_pixel == 16)*/ uint16_t texture_mode = 2;
+    if (texture->bits_per_pixel == 8) texture_mode = 1;
+    else if (texture->bits_per_pixel == 4) texture_mode = 0;
+    #ifdef _DEBUG
+    else printf("[WARN] texture->bits_per_pixel: got %i, expected 4, 8, or 16\n", texture->bits_per_pixel);
+    #endif
+
+    // Store texture metadata
+    uint32_t offset_u = texture_rect.x;
+    if (texture->bits_per_pixel == 8) offset_u *= 2;
+    else if (texture->bits_per_pixel == 4) offset_u *= 4;
+
+    const texture_entry_t tex_entry = {
+        .tpage = getTPage(texture_mode, 0, texture_rect.x, texture_rect.y),
+        .clut = getClut(palette_rect.x, palette_rect.y),
+		.width = texture->width,
+		.height = texture->height,
+        .pool_offset_u = (uint8_t)(offset_u & 0xFF),
+        .pool_offset_v = (uint8_t)(texture_rect.y & 0xFF),
+        .texture_pool_id = 0,
+        .texture_entry_id = texture_id,
+        .palette_pool_id = 3,
+        .palette_entry_id = palette_id,
+        .allocated = 1,
+        .average_color = texture->avg_color,
+    };
+
+    switch (category) {
+        case TEX_CAT_LEVEL: textures_level[index] = tex_entry; break;
+        case TEX_CAT_ENTITY: textures_entity[index] = tex_entry; break;
+        case TEX_CAT_WEAPON: textures_weapon[index] = tex_entry; break;
+        case TEX_CAT_MISC: textures_misc[index] = tex_entry; break;
+        case TEX_CAT_PERSISTENT: textures_persistent[index] = tex_entry; break;
+        default: break;
+    }
 }
 
 void renderer_set_video_mode(video_mode_t new_video_mode) {
@@ -300,6 +376,17 @@ int renderer_height(void) {
 }
 
 texture_entry_t* renderer_get_texture_entry(texture_category_t category, int texture_id) {
+    if (texture_id >= 0) {
+        switch (category) {
+            case TEX_CAT_NONE: return NULL;
+            case TEX_CAT_LEVEL: return &textures_level[texture_id];
+            case TEX_CAT_ENTITY: return &textures_entity[texture_id];
+            case TEX_CAT_WEAPON: return &textures_weapon[texture_id];
+            case TEX_CAT_MISC: return &textures_misc[texture_id];
+            case TEX_CAT_PERSISTENT: return &textures_persistent[texture_id];
+            default: printf("[ERROR] Invalid texture category %i\n", (int)category); return NULL;
+        }
+    }
     return NULL;
 }
 
