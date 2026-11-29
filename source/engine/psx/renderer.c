@@ -40,6 +40,7 @@ video_mode_t video_mode = {.bits = {
 
 int event_vblank = -1;
 int frame_counter = 0;
+int frames_to_blank = 2;
 
 void vblank_callback(void) {
     ++frame_counter;
@@ -165,6 +166,14 @@ void renderer_end_frame(void) {
     wait_for_vsync();
 
     // poke the gpu to have it scan out the newly rendered frame
+    if (frames_to_blank > 0) {
+        set_enable_display(0);
+        frames_to_blank--;
+    }
+    else if (frames_to_blank == 0) {
+        set_enable_display(1);
+        frames_to_blank--;
+    }
     fb_presenting = fb_drawing;
     fb_drawing = (fb_drawing + 1) % 2;
     trans_to_present_buffer(fb_presenting);
