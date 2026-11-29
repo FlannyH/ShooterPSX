@@ -227,6 +227,11 @@ void renderer_draw_2d_quad(vec2_t tl, vec2_t tr, vec2_t bl, vec2_t br, vec2_t uv
     const int biased_depth = depth + depth_bias;
     if (biased_depth < 0 || biased_depth >= ORD_TBL_LENGTH) return;
 
+    if (video_mode.bits.ntsc0_pal1 == 0) {
+        tl.y -= SCALAR(16);
+        br.y -= SCALAR(16);
+    }
+
     texture_entry_t* entry = renderer_get_texture_entry(category, texture_id);
 
     uint32_t* quad = next_primitive;
