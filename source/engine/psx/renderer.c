@@ -225,27 +225,36 @@ void renderer_draw_2d_quad(vec2_t tl, vec2_t tr, vec2_t bl, vec2_t br, vec2_t uv
     const int biased_depth = depth + depth_bias;
     if (biased_depth < 0 || biased_depth >= ORD_TBL_LENGTH) return;
 
+    texture_entry_t* entry = renderer_get_texture_entry(category, texture_id);
+
     uint32_t* quad = next_primitive;
-    next_primitive += 6;
+    next_primitive += 10;
 
     // insert new packet into ordering table
     quad[0] = as_u32(&(gpu_packet_t){
         .next = ord_tbl[fb_drawing][biased_depth].next,
-        .length = 5
+        .length = 9
     });
     quad[1] = as_u32(&(gpu_cmd_gp0_polygon_t){
         .color               = {color.r, color.g, color.b},
         .ignore_vertex_color = 0,
         .semi_transparent    = 0,
-        .textured            = 0,
+        .textured            = 1,
         .quad                = 1,
         .gouraud_shaded      = 0,
         .gp0_type            = GPU_CMD_GP0_POLY,
     });
     quad[2] = as_u32(&(gpu_vertex_t){tl.x / ONE, tl.y / ONE});
-    quad[3] = as_u32(&(gpu_vertex_t){br.x / ONE, tl.y / ONE});
-    quad[4] = as_u32(&(gpu_vertex_t){tl.x / ONE, br.y / ONE});
-    quad[5] = as_u32(&(gpu_vertex_t){br.x / ONE, br.y / ONE});
+    quad[3] = as_u32(&(gpu_uv_t){.u = (uv_tl.x / ONE) + entry->pool_offset_u, .v = (uv_tl.y / ONE) + entry->pool_offset_v, .clut = entry->clut});
+    quad[4] = as_u32(&(gpu_vertex_t){br.x / ONE, tl.y / ONE});
+    quad[5] = as_u32(&(gpu_uv_t){.u = (uv_br.x / ONE) + entry->pool_offset_u, .v = (uv_tl.y / ONE) + entry->pool_offset_v, .page = entry->tpage});
+    quad[6] = as_u32(&(gpu_vertex_t){tl.x / ONE, br.y / ONE});
+    quad[7] = as_u32(&(gpu_uv_t){.u = (uv_tl.x / ONE) + entry->pool_offset_u, .v = (uv_br.y / ONE) + entry->pool_offset_v});
+    quad[8] = as_u32(&(gpu_vertex_t){br.x / ONE, br.y / ONE});
+    quad[9] = as_u32(&(gpu_uv_t){.u = (uv_br.x / ONE) + entry->pool_offset_u, .v = (uv_br.y / ONE) + entry->pool_offset_v});
+    for (int i = 0; i < 10; ++i) {
+        printf("word %i: 0x%08X\n", i, quad[i]);
+    }
     ord_tbl[fb_drawing][biased_depth] = (gpu_packet_t) {
         .next = &quad[0],
         .length = 0,
