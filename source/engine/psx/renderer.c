@@ -114,7 +114,7 @@ void gpu_sync(void) {
         while (DMA_CHANNEL_CONTROL(DMA_GPU) & DMA_BUSY) NOP();
         while (GPU_STAT->ready_for_gpu_write == 0) NOP();
         GPU_GP1 = as_u32(&(gpu_cmd_gp1_dma_direction_t) {
-            .dma_direction = 0,
+            .dma_direction = CMD_DMA_DIRECTION_OFF,
             .gp1_type = GPU_CMD_GP1_DMA_DIRECTION
         });
     }
@@ -131,6 +131,10 @@ void clear_ord_tbl(int index) {
 
 void start_ord_tbl_dma(int index) {
     if (index < 0 || index >= 2) return;
+    GPU_GP1 = as_u32(&(gpu_cmd_gp1_dma_direction_t) {
+        .dma_direction = CMD_DMA_DIRECTION_GP0_WRITE,
+        .gp1_type = GPU_CMD_GP1_DMA_DIRECTION
+    });
     DMA_CONTROL |= DMA_CHANNEL_ENABLE(DMA_GPU);
     DMA_BASE_ADDR(DMA_GPU) = (uint32_t)&ord_tbl[index][ORD_TBL_LENGTH-1];
     DMA_CHANNEL_CONTROL(DMA_GPU) = (DMA_LINKED_LIST_MODE | DMA_START | DMA_TO_DEVICE);
