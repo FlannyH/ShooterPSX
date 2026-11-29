@@ -171,6 +171,8 @@ void renderer_begin_frame(void) {
 }
 
 void renderer_end_frame(void) {
+    renderer_tick_fade();
+
     // finish the currently rendering frame (fb_drawing, ord_tbl_being_read)
     gpu_sync();
     wait_for_vsync();
@@ -252,9 +254,6 @@ void renderer_draw_2d_quad(vec2_t tl, vec2_t tr, vec2_t bl, vec2_t br, vec2_t uv
     quad[7] = as_u32(&(gpu_uv_t){.u = (uv_tl.x / ONE) + entry->pool_offset_u, .v = (uv_br.y / ONE) + entry->pool_offset_v});
     quad[8] = as_u32(&(gpu_vertex_t){br.x / ONE, br.y / ONE});
     quad[9] = as_u32(&(gpu_uv_t){.u = (uv_br.x / ONE) + entry->pool_offset_u, .v = (uv_br.y / ONE) + entry->pool_offset_v});
-    for (int i = 0; i < 10; ++i) {
-        printf("word %i: 0x%08X\n", i, quad[i]);
-    }
     ord_tbl[fb_drawing][biased_depth] = (gpu_packet_t) {
         .next = &quad[0],
         .length = 0,
@@ -266,7 +265,48 @@ void renderer_draw_2d_line(vec2_t v0, vec2_t v1, pixel32_t color, int depth) {
 }
 
 void renderer_apply_fade(scalar_t fade_level) {
+    int fade = fade_level / ONE;
+    if (fade <= 0) return;
+    if (fade > 255) fade = 255;
+    fade *= fade;
+    fade /= 255;
 
+    uint32_t* rectangle = next_primitive;
+    next_primitive += 4;
+
+    rectangle[0] = as_u32(&(gpu_packet_t){
+        .next = ord_tbl[fb_drawing][0].next,
+        .length = 4,
+    });
+    rectangle[1] = as_u32(&(gpu_cmd_gp0_tex_page_t){
+        .tex_page = (gpu_tex_page_t){
+            .x_by_64 = 0,
+            .x_by_64 = 0,
+            .semi_transparency = 2,
+            .enable_dither = 1,
+            .draw_to_display_buffer = 0,
+            .y_by_512 = 0,
+            .flip_x = 0,
+            .flip_y = 0,
+            .unused = 0,
+        },
+        .attribute_type = CMD_ATTRIBUTE_TEX_PAGE,
+        .gp0_type = GPU_CMD_GP0_ENV,
+    });
+    rectangle[2] = as_u32(&(gpu_cmd_gp0_rectangle_t){
+        .color               = {fade, fade, fade},
+        .ignore_vertex_color = 0,
+        .semi_transparent    = 1,
+        .textured            = 0,
+        .size                = 0,
+        .gp0_type            = GPU_CMD_GP0_RECT,
+    });
+    rectangle[3] = as_u32(&(gpu_vertex_t){0, 0});
+    rectangle[4] = as_u32(&(gpu_vertex_t){res_x, res_y});
+    ord_tbl[fb_drawing][0] = (gpu_packet_t) {
+        .next = &rectangle[0],
+        .length = 0,
+    };
 }
 
 void renderer_debug_draw_line(vec3_t v0, vec3_t v1, pixel32_t color, const transform_t* model_transform) {
