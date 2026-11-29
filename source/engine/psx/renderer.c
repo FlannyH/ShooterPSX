@@ -148,7 +148,8 @@ void renderer_init(void) {
     set_video_output(res_x, res_y, video_mode.bits.ntsc0_pal1);
     set_framebuffer(0, (gpu_vertex_t){0, 0}, (gpu_vertex_t){res_x, res_y});
     set_framebuffer(1, (gpu_vertex_t){res_x, 0}, (gpu_vertex_t){res_x, res_y});
-    set_enable_display(1);
+    set_enable_display(0);
+    renderer_psx_clear_vram((svec2_t){0, 0}, (svec2_t){1023, 511}, (pixel32_t){0, 0, 0, 255});
     init_vsync();
 }
 
@@ -303,5 +304,19 @@ texture_entry_t* renderer_get_texture_entry(texture_category_t category, int tex
 }
 
 void renderer_psx_clear_vram(svec2_t top_left, svec2_t size, pixel32_t color) {
-
+    wait_for_gp0_ready();
+    GPU_GP0 = as_u32(&(gpu_cmd_gp0_misc_t){
+        .color     = {color.r, color.g, color.b},
+        .misc_type = CMD_MISC_FILL_RECT,
+        .gp0_type  = GPU_CMD_GP0_MISC,
+    });
+    GPU_GP0 = as_u32(&(gpu_vertex_t){
+        .x = top_left.x,
+        .y = top_left.y,
+    });
+    GPU_GP0 = as_u32(&(gpu_vertex_t){
+        .x = size.x,
+        .y = size.y,
+    });
+    wait_for_gp0_ready();
 }
