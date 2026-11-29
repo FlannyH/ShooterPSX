@@ -1,22 +1,35 @@
 #include "../renderer.h"
 #include "renderer.h"
+#include "helpers.h"
 #include "hardware/dma.h"
 #include "hardware/gpu.h"
+#include "hardware/irq.h"
+#include "hardware/kernel_b.h"
+#include "hardware/kernel_sys.h"
 
-#define FRAMEBUFFER_COUNT 2
+#define ORD_TBL_LENGTH 4096
 
 typedef struct {
     gpu_vertex_t top_left;
     gpu_vertex_t size;
 } framebuffer_t;
 
-framebuffer_t framebuffers[FRAMEBUFFER_COUNT] = {0};
-int fb_draw  = 0; // as in which ordering tables will it store render commands to which the gpu will be executing
-int fb_present = -1; // as in which frame is currently being presented. -1 means no frame is ready yet
+framebuffer_t framebuffers[2] = {0};
+
+gpu_packet_t ord_tbl[2][ORD_TBL_LENGTH] = {0};
+
+// from the gpu side
+int fb_presenting = -1; // which framebuffer is the gpu currently scanning out to the tv, -1 = no frame ready yet
+int fb_drawing = 0; // which framebuffer is the gpu currently drawing to
+
+// from the cpu side
+int ord_tbl_being_read = -1; // which ordering index is the renderer currently reading?
+int ord_tbl_to_fill = 0; // which ordering table index should the renderer currently submit packets into
 
 int res_x = 0;
 int res_y = 0;
 uint32_t* next_primitive = NULL;
+int depth_bias = 0;
 
 video_mode_t video_mode = {.bits = {
     .ntsc0_pal1 = 0,
@@ -25,110 +38,27 @@ video_mode_t video_mode = {.bits = {
     .vsync_frames = 1,
 }};
 
-#define NOP() __asm__ volatile("");
+int event_vblank = -1;
+int frame_counter = 0;
 
-uint32_t as_u32(const void* value) {
-    return *(uint32_t*)value;
+void vblank_callback(void) {
+    ++frame_counter;
 }
 
-void wait_for_gp0_ready(void) {
-    while (!(GPU_STAT->ready_for_command)) NOP();
+void wait_for_vsync() {
+    if (event_vblank != -1) kernel_wait_event(event_vblank);
 }
 
-void reset_gpu(void) {
-    GPU_GP1 = as_u32(&(gpu_cmd_gp1_reset_gpu_t) {
-        .gp1_type = GPU_CMD_GP1_RESET_GPU
-    });
-}
-
-void set_video_output(int16_t new_res_x, int16_t new_res_y, int set_pal) {
-    res_x = new_res_x;
-    res_y = new_res_y;
-
-    // Set video output mode based on resolution
-    gpu_cmd_gp1_display_mode_t display_mode_params = {
-        .is_pal            = set_pal,
-        .flip_horizontally = 0,
-        .gp1_type          = GPU_CMD_GP1_DISPLAY_MODE,
-    };
-
-    const int32_t center_x = 0x760;                 // i love magic numbers
-    const int32_t center_y = set_pal ? 0xa3 : 0x88; // i love magic numbers
-    int32_t offset_x       = 0;
-    int32_t offset_y       = 0;
-
-    if (res_x <= 256) {
-        display_mode_params.res_x1 = 0;
-        display_mode_params.res_x2 = 0;
-        offset_x                   = (res_x * 10) / 2;
-    } else if (res_x <= 320) {
-        display_mode_params.res_x1 = 1;
-        display_mode_params.res_x2 = 0;
-        offset_x                   = (res_x * 8) / 2;
-    } else if (res_x <= 368) {
-        display_mode_params.res_x1 = 0;
-        display_mode_params.res_x2 = 1;
-        offset_x                   = (res_x * 7) / 2;
-    } else if (res_x <= 512) {
-        display_mode_params.res_x1 = 2;
-        display_mode_params.res_x2 = 0;
-        offset_x                   = (res_x * 5) / 2;
-    } else if (res_x <= 640) {
-        display_mode_params.res_x1 = 3;
-        display_mode_params.res_x2 = 0;
-        offset_x                   = (res_x * 4) / 2;
-    } else {
-        printf("Invalid res_x %i - res_x must be 640 or lower", res_x);
-    }
-
-    if ((set_pal && res_y <= 288) || (!set_pal && res_y <= 240)) {
-        display_mode_params.interlaced = 0;
-        display_mode_params.res_y      = 0;
-        offset_y                       = res_y / 2;
-    } else if ((set_pal && res_y <= 576) || (!set_pal && res_y <= 480)) {
-        display_mode_params.interlaced = 1;
-        display_mode_params.res_y      = 1;
-        offset_y                       = res_y / 4;
-    } else {
-        printf("invalid res_y %i - res_y must be 576 or lower for PAL, and 480 or lower for NTSC\n", res_y);
-    }
-
-    GPU_GP1 = as_u32(&(gpu_cmd_gp1_display_range_x_t) {
-        .x1       = center_x - offset_x,
-        .x2       = center_x + offset_x,
-        .gp1_type = GPU_CMD_GP1_DISPLAY_RANGE_X,
-    });
-
-    GPU_GP1 = as_u32(&(gpu_cmd_gp1_display_range_y_t) {
-        .y1       = center_y - offset_y,
-        .y2       = center_y + offset_y,
-        .gp1_type = GPU_CMD_GP1_DISPLAY_RANGE_Y,
-    });
-
-    GPU_GP1 = as_u32(&(gpu_cmd_gp1_display_area_start_t) {
-        .x        = 0,
-        .y        = 0,
-        .gp1_type = GPU_CMD_GP1_DISPLAY_AREA_START,
-    });
-
-    GPU_GP1 = as_u32(&display_mode_params);
-
-    wait_for_gp0_ready();
-
-    GPU_GP1 = as_u32(&(gpu_cmd_gp0_tex_page_t) {
-        .tex_page =
-            {
-                .enable_dither          = 1,
-                .draw_to_display_buffer = 0,
-            },
-        .attribute_type = CMD_ATTRIBUTE_TEX_PAGE,
-        .gp0_type       = GPU_CMD_GP0_ENV,
-    });
+void init_vsync(void) {
+    kernel_enter_critical_section(); // we must not interrupt the cpu during the sacred rituals
+    event_vblank = kernel_open_event(0xF2000003, 0x0002, 0x2000, 0);
+    if (event_vblank != -1) kernel_enable_event(event_vblank);
+    kernel_exit_critical_section();
 }
 
 void set_framebuffer(int index, gpu_vertex_t top_left, gpu_vertex_t size) {
-    if (index < 0 || index >= FRAMEBUFFER_COUNT) {
-        printf("invalid framebuffer index %i - must be between 0 and %i\n", index, FRAMEBUFFER_COUNT);
+    if (index < 0 || index >= 2) {
+        printf("invalid framebuffer index %i - must be between 0 and %i\n", index, 2);
         return;
     }
     framebuffers[index].size.x     = size.x;
@@ -154,8 +84,8 @@ void trans_to_draw_buffer(uint32_t index) {
     });
     wait_for_gp0_ready();
     GPU_GP0 = as_u32(&(gpu_cmd_gp0_draw_offset_t){
-        .x              = (int32_t)(framebuffers[index].top_left.x + framebuffers[index].size.x / 2),
-        .y              = (int32_t)(framebuffers[index].top_left.y + framebuffers[index].size.y / 2),
+        .x              = (int32_t)(framebuffers[index].top_left.x),
+        .y              = (int32_t)(framebuffers[index].top_left.y),
         .attribute_type = CMD_ATTRIBUTE_DRAW_OFFSET,
         .gp0_type       = GPU_CMD_GP0_ENV,
     });
@@ -181,13 +111,29 @@ void gpu_sync(void) {
         while (GPU_STAT->ready_for_gpu_write == 0) NOP();
     }
     else {
-        while (DMA_CHANNEL_CONTROL(2) & DMA_BUSY) NOP();
+        while (DMA_CHANNEL_CONTROL(DMA_GPU) & DMA_BUSY) NOP();
         while (GPU_STAT->ready_for_gpu_write == 0) NOP();
         GPU_GP1 = as_u32(&(gpu_cmd_gp1_dma_direction_t) {
             .dma_direction = 0,
             .gp1_type = GPU_CMD_GP1_DMA_DIRECTION
         });
     }
+}
+
+void clear_ord_tbl(int index) {
+    if (index < 0 || index >= 2) return;
+    DMA_CONTROL |= DMA_CHANNEL_ENABLE(DMA_OTC);
+    DMA_BASE_ADDR(DMA_OTC) = (uint32_t)&ord_tbl[index][ORD_TBL_LENGTH-1];
+    DMA_BLOCK_CONTROL(DMA_OTC) = ORD_TBL_LENGTH;
+    DMA_CHANNEL_CONTROL(DMA_OTC) = (DMA_TO_RAM | DMA_START | DMA_FORCE_START | DMA_TO_DEVICE | DMA_BURST_MODE);
+    while (DMA_CHANNEL_CONTROL(DMA_OTC) & DMA_BUSY) NOP();
+}
+
+void start_ord_tbl_dma(int index) {
+    if (index < 0 || index >= 2) return;
+    DMA_CONTROL |= DMA_CHANNEL_ENABLE(DMA_GPU);
+    DMA_BASE_ADDR(DMA_GPU) = (uint32_t)&ord_tbl[index][ORD_TBL_LENGTH-1];
+    DMA_CHANNEL_CONTROL(DMA_GPU) = (DMA_LINKED_LIST_MODE | DMA_START | DMA_TO_DEVICE);
 }
 
 void renderer_init(void) {
@@ -198,29 +144,54 @@ void renderer_init(void) {
     set_framebuffer(0, (gpu_vertex_t){0, 0}, (gpu_vertex_t){res_x, res_y});
     set_framebuffer(1, (gpu_vertex_t){res_x, 0}, (gpu_vertex_t){res_x, res_y});
     set_enable_display(1);
+    init_vsync();
 }
 
 void renderer_begin_frame(void) {
-    fb_draw = (fb_draw + 1) % FRAMEBUFFER_COUNT;
-    trans_to_draw_buffer(fb_draw);
-
     mem_stack_release(STACK_TEMP);
-    uint32_t* primitive_buffer_on_temp_stack = (uint32_t*)mem_stack_alloc(256 * KiB, STACK_TEMP);
-    next_primitive = &primitive_buffer_on_temp_stack[fb_draw * ((128 * KiB) / sizeof(uint32_t))];
-
+    uint32_t* primitive_buffer_on_temp_stack = (uint32_t*)mem_stack_alloc(2 * 128 * KiB, STACK_TEMP);
+    next_primitive = &primitive_buffer_on_temp_stack[ord_tbl_to_fill * ((128 * KiB) / sizeof(uint32_t))];
     renderer_set_depth_bias(0);
+    clear_ord_tbl(ord_tbl_to_fill);
 }
 
 void renderer_end_frame(void) {
-    renderer_tick_fade();
+    // finish the currently rendering frame (fb_drawing, ord_tbl_being_read)
     gpu_sync();
-    // wait_vsync();
-    fb_present = (fb_present + 1) % FRAMEBUFFER_COUNT;
-    trans_to_present_buffer(fb_present);
+    wait_for_vsync();
+
+    // poke the gpu to have it scan out the newly rendered frame
+    fb_presenting = fb_drawing;
+    fb_drawing = (fb_drawing + 1) % 2;
+    trans_to_present_buffer(fb_presenting);
+    trans_to_draw_buffer(fb_drawing);
+
+    // send the newly created command list to the gpu via dma
+    ord_tbl_being_read = ord_tbl_to_fill;
+    ord_tbl_to_fill = (ord_tbl_to_fill + 1) % 2;
+    start_ord_tbl_dma(ord_tbl_being_read);
 }
 
 void renderer_set_view(const transform_t* view_transform) {
 
+}
+
+void renderer_clear_fb(pixel32_t color) {
+    uint32_t* fill = next_primitive;
+    next_primitive += 3;
+    fill[0] = as_u32(&(gpu_cmd_gp0_misc_t){
+        .color     = {color.r, color.g, color.b},
+        .misc_type = CMD_MISC_FILL_RECT,
+        .gp0_type  = GPU_CMD_GP0_MISC,
+    });
+    fill[1] = as_u32(&(gpu_vertex_t){
+        .x = (int16_t)(framebuffers[fb_drawing].top_left.x),
+        .y = (int16_t)(framebuffers[fb_drawing].top_left.y),
+    });
+    fill[2] = as_u32(&(gpu_vertex_t){
+        .x = (int16_t)(framebuffers[fb_drawing].size.x),
+        .y = (int16_t)(framebuffers[fb_drawing].size.y),
+    });
 }
 
 void renderer_draw_mesh_shaded(mesh_t* mesh, const transform_t* model_transform, int local, int facing_camera) {
@@ -228,7 +199,34 @@ void renderer_draw_mesh_shaded(mesh_t* mesh, const transform_t* model_transform,
 }
 
 void renderer_draw_2d_quad(vec2_t tl, vec2_t tr, vec2_t bl, vec2_t br, vec2_t uv_tl, vec2_t uv_br, pixel32_t color, int depth, int texture_id, texture_category_t category) {
+    const int biased_depth = depth + depth_bias;
+    if (biased_depth < 0 || biased_depth >= ORD_TBL_LENGTH) return;
 
+    uint32_t* quad = next_primitive;
+    next_primitive += 6;
+
+    // insert new packet into ordering table
+    quad[0] = as_u32(&(gpu_packet_t){
+        .next = ord_tbl[fb_drawing][biased_depth].next,
+        .length = 5
+    });
+    quad[1] = as_u32(&(gpu_cmd_gp0_polygon_t){
+        .color               = {color.r, color.g, color.b},
+        .ignore_vertex_color = 0,
+        .semi_transparent    = 0,
+        .textured            = 0,
+        .quad                = 1,
+        .gouraud_shaded      = 0,
+        .gp0_type            = GPU_CMD_GP0_POLY,
+    });
+    quad[2] = as_u32(&(gpu_vertex_t){tl.x / ONE, tl.y / ONE});
+    quad[3] = as_u32(&(gpu_vertex_t){br.x / ONE, tl.y / ONE});
+    quad[4] = as_u32(&(gpu_vertex_t){tl.x / ONE, br.y / ONE});
+    quad[5] = as_u32(&(gpu_vertex_t){br.x / ONE, br.y / ONE});
+    ord_tbl[fb_drawing][biased_depth] = (gpu_packet_t) {
+        .next = &quad[0],
+        .length = 0,
+    };
 }
 
 void renderer_draw_2d_line(vec2_t v0, vec2_t v1, pixel32_t color, int depth) {
@@ -264,7 +262,7 @@ video_mode_t renderer_get_video_mode(void) {
 }
 
 scalar_t renderer_delta_time(dt_flags_t flags) {
-    return 0;
+    return SCALAR(0.016);
 }
 
 int renderer_should_close(void) {
@@ -272,7 +270,7 @@ int renderer_should_close(void) {
 }
 
 void renderer_set_depth_bias(int bias) {
-
+    depth_bias = bias;
 }
 
 int renderer_n_meshes_drawn(void) {
@@ -280,11 +278,11 @@ int renderer_n_meshes_drawn(void) {
 }
 
 int renderer_width(void) {
-    return 0;
+    return res_x;
 }
 
 int renderer_height(void) {
-    return 0;
+    return res_y;
 }
 
 texture_entry_t* renderer_get_texture_entry(texture_category_t category, int texture_id) {

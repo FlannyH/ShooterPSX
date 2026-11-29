@@ -93,6 +93,7 @@ void renderer_init(void); // Initializes the renderer by configuring the GPU, se
 void renderer_begin_frame(void); // preparing it for a new frame
 void renderer_end_frame(void); // Draws the render queue, swaps the drawbuffer, clears the render queue, and applies the display environments
 void renderer_set_view(const transform_t* view_transform); // Any 3D draw calls after this will use this view matrix
+void renderer_clear_fb(pixel32_t color);
 void renderer_draw_mesh_shaded(mesh_t* mesh, const transform_t* model_transform, int local, int facing_camera); // Draws a 3D mesh at a given transform using shaded triangle primitives. Setting local to 1 draws it relative to the camera view.
 void renderer_draw_2d_quad(vec2_t tl, vec2_t tr, vec2_t bl, vec2_t br, vec2_t uv_tl, vec2_t uv_br, pixel32_t color, int depth, int texture_id, texture_category_t category);
 void renderer_draw_2d_line(vec2_t v0, vec2_t v1, pixel32_t color, int depth);
