@@ -10,6 +10,8 @@
 #include "hardware/kernel_b.h"
 #include "hardware/kernel_sys.h"
 
+void *InterruptCallback(int irq, void (*func)(void)); // todo(irq_handling): desc: switch away from psn00b's irq handling
+
 #define ORD_TBL_LENGTH 4096
 
 typedef struct {
@@ -77,7 +79,7 @@ void init_vsync(void) {
 void init_time(void) {
     TIMER_MODE(1) = TIMER_SYNC_ENABLE | TIMER_USE_HBLANK | TIMER_IRQ_AFTER_OVERFLOW | TIMER_IRQ_REPEAT;
     kernel_enter_critical_section();
-	InterruptCallback(IRQ_CHN_TIMER1, &hblank_overflow_callback); // todo(irq_handling): desc: switch away from psn00b's irq handling
+    InterruptCallback(IRQ_CHN_TIMER1, &hblank_overflow_callback);
     kernel_exit_critical_section();
 }
 
@@ -242,13 +244,16 @@ void renderer_clear_fb(pixel32_t color) {
         .y = (int16_t)(framebuffers[fb_drawing].size.y),
     });
     ord_tbl[fb_drawing][ORD_TBL_LENGTH - 1] = (gpu_packet_t) {
-        .next = &fill[0],
+        .next = (uint32_t)&fill[0],
         .length = 0,
     };
 }
 
 void renderer_draw_mesh_shaded(mesh_t* mesh, const transform_t* model_transform, int local, int facing_camera) {
-
+    (void)mesh;
+    (void)model_transform;
+    (void)local;
+    (void)facing_camera;
 }
 
 void renderer_draw_2d_quad(vec2_t tl, vec2_t tr, vec2_t bl, vec2_t br, vec2_t uv_tl, vec2_t uv_br, pixel32_t color, int depth, int texture_id, texture_category_t category) {
@@ -257,6 +262,8 @@ void renderer_draw_2d_quad(vec2_t tl, vec2_t tr, vec2_t bl, vec2_t br, vec2_t uv
 
     if (video_mode.bits.ntsc0_pal1 == 0) {
         tl.y -= SCALAR(16);
+        tr.y -= SCALAR(16);
+        bl.y -= SCALAR(16);
         br.y -= SCALAR(16);
     }
 
@@ -281,20 +288,23 @@ void renderer_draw_2d_quad(vec2_t tl, vec2_t tr, vec2_t bl, vec2_t br, vec2_t uv
     });
     quad[2] = as_u32(&(gpu_vertex_t){tl.x / ONE, tl.y / ONE});
     quad[3] = as_u32(&(gpu_uv_t){.u = (uv_tl.x / ONE) + entry->pool_offset_u, .v = (uv_tl.y / ONE) + entry->pool_offset_v, .clut = entry->clut});
-    quad[4] = as_u32(&(gpu_vertex_t){br.x / ONE, tl.y / ONE});
+    quad[4] = as_u32(&(gpu_vertex_t){tr.x / ONE, tr.y / ONE});
     quad[5] = as_u32(&(gpu_uv_t){.u = (uv_br.x / ONE) + entry->pool_offset_u, .v = (uv_tl.y / ONE) + entry->pool_offset_v, .page = entry->tpage});
-    quad[6] = as_u32(&(gpu_vertex_t){tl.x / ONE, br.y / ONE});
+    quad[6] = as_u32(&(gpu_vertex_t){bl.x / ONE, bl.y / ONE});
     quad[7] = as_u32(&(gpu_uv_t){.u = (uv_tl.x / ONE) + entry->pool_offset_u, .v = (uv_br.y / ONE) + entry->pool_offset_v});
     quad[8] = as_u32(&(gpu_vertex_t){br.x / ONE, br.y / ONE});
     quad[9] = as_u32(&(gpu_uv_t){.u = (uv_br.x / ONE) + entry->pool_offset_u, .v = (uv_br.y / ONE) + entry->pool_offset_v});
     ord_tbl[fb_drawing][biased_depth] = (gpu_packet_t) {
-        .next = &quad[0],
+        .next = (uint32_t)&quad[0],
         .length = 0,
     };
 }
 
 void renderer_draw_2d_line(vec2_t v0, vec2_t v1, pixel32_t color, int depth) {
-
+    (void)v0;
+    (void)v1;
+    (void)color;
+    (void)depth;
 }
 
 void renderer_apply_fade(scalar_t fade_level) {
@@ -314,7 +324,7 @@ void renderer_apply_fade(scalar_t fade_level) {
     rectangle[1] = as_u32(&(gpu_cmd_gp0_tex_page_t){
         .tex_page = (gpu_tex_page_t){
             .x_by_64 = 0,
-            .x_by_64 = 0,
+            .y_by_256 = 0,
             .semi_transparency = 2,
             .enable_dither = 1,
             .draw_to_display_buffer = 0,
@@ -337,13 +347,16 @@ void renderer_apply_fade(scalar_t fade_level) {
     rectangle[3] = as_u32(&(gpu_vertex_t){0, 0});
     rectangle[4] = as_u32(&(gpu_vertex_t){res_x, res_y});
     ord_tbl[fb_drawing][0] = (gpu_packet_t) {
-        .next = &rectangle[0],
+        .next = (uint32_t)&rectangle[0],
         .length = 0,
     };
 }
 
 void renderer_debug_draw_line(vec3_t v0, vec3_t v1, pixel32_t color, const transform_t* model_transform) {
-
+    (void)v0;
+    (void)v1;
+    (void)color;
+    (void)model_transform;
 }
 
 void renderer_upload_texture(const texture_cpu_t* texture, int index, texture_category_t category) {
@@ -371,7 +384,6 @@ void renderer_upload_texture(const texture_cpu_t* texture, int index, texture_ca
         priority_set = priorities_small;
     }
 
-    int pool_id = -1;
     for (int pool_id = 0; pool_id < 4; ++pool_id) {
         texture_id = texture_pool_alloc(priority_set[pool_id], width, height);
         if (texture_id >= 0) {
@@ -419,8 +431,8 @@ void renderer_upload_texture(const texture_cpu_t* texture, int index, texture_ca
     const texture_entry_t tex_entry = {
         .tpage = getTPage(texture_mode, 0, texture_rect.x, texture_rect.y),
         .clut = getClut(palette_rect.x, palette_rect.y),
-		.width = texture->width,
-		.height = texture->height,
+        .width = texture->width,
+        .height = texture->height,
         .pool_offset_u = (uint8_t)(offset_u & 0xFF),
         .pool_offset_v = (uint8_t)(texture_rect.y & 0xFF),
         .texture_pool_id = texture_pool_id,

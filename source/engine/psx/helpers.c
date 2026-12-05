@@ -1,4 +1,5 @@
 #include "helpers.h"
+#include <stdio.h>
 
 void set_video_output(int16_t new_res_x, int16_t new_res_y, int set_pal) {
     // Set video output mode based on resolution
