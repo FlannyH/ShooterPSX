@@ -203,20 +203,28 @@ void renderer_set_view(const transform_t* view_transform) {
 
 void renderer_clear_fb(pixel32_t color) {
     uint32_t* fill = next_primitive;
-    next_primitive += 3;
-    fill[0] = as_u32(&(gpu_cmd_gp0_misc_t){
+    next_primitive += 4;
+    fill[0] = as_u32(&(gpu_packet_t){
+        .next = ord_tbl[fb_drawing][ORD_TBL_LENGTH - 1].next,
+        .length = 3
+    });
+    fill[1] = as_u32(&(gpu_cmd_gp0_misc_t){
         .color     = {color.r, color.g, color.b},
         .misc_type = CMD_MISC_FILL_RECT,
         .gp0_type  = GPU_CMD_GP0_MISC,
     });
-    fill[1] = as_u32(&(gpu_vertex_t){
+    fill[2] = as_u32(&(gpu_vertex_t){
         .x = (int16_t)(framebuffers[fb_drawing].top_left.x),
         .y = (int16_t)(framebuffers[fb_drawing].top_left.y),
     });
-    fill[2] = as_u32(&(gpu_vertex_t){
+    fill[3] = as_u32(&(gpu_vertex_t){
         .x = (int16_t)(framebuffers[fb_drawing].size.x),
         .y = (int16_t)(framebuffers[fb_drawing].size.y),
     });
+    ord_tbl[fb_drawing][ORD_TBL_LENGTH - 1] = (gpu_packet_t) {
+        .next = &fill[0],
+        .length = 0,
+    };
 }
 
 void renderer_draw_mesh_shaded(mesh_t* mesh, const transform_t* model_transform, int local, int facing_camera) {
