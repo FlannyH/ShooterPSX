@@ -5,6 +5,7 @@
 #include "helpers.h"
 #include "hardware/dma.h"
 #include "hardware/gpu.h"
+#include "hardware/gte.h"
 #include "hardware/irq.h"
 #include "hardware/timer.h"
 #include "hardware/kernel_b.h"
@@ -13,6 +14,12 @@
 void *InterruptCallback(int irq, void (*func)(void)); // todo(irq_handling): desc: switch away from psn00b's irq handling
 
 #define ORD_TBL_LENGTH 4096
+
+#if FRAC_BITS > 12
+#define SCALAR_TO_F12(val) ((val) >> (FRAC_BITS - 12))
+#else
+#define SCALAR_TO_F12(val) ((val) << (12 - FRAC_BITS))
+#endif
 
 typedef struct {
     gpu_vertex_t top_left;
@@ -48,6 +55,8 @@ int frame_counter = 0;
 int hblank_counter_coarse = 0;
 int hblank_counter_prev = 0;
 int frames_to_blank = 2;
+
+gte_matrix_t view_matrix = {0};
 
 scalar_t curr_dt = SCALAR(1.0 / 30.0);
 
@@ -220,7 +229,38 @@ void renderer_end_frame(void) {
 }
 
 void renderer_set_view(const transform_t* view_transform) {
+    // translation vector
+    GTE_CTRL_SET_IMM(GTE_CTRL_TRX, -view_transform->position.x / ONE);
+    GTE_CTRL_SET_IMM(GTE_CTRL_TRY, -view_transform->position.y / ONE);
+    GTE_CTRL_SET_IMM(GTE_CTRL_TRZ, -view_transform->position.z / ONE);
 
+    // rotation - calculate values
+    const scalar_t sx = trig_sin(view_transform->rotation.x);
+    const scalar_t sy = trig_sin(view_transform->rotation.y);
+    const scalar_t sz = trig_sin(view_transform->rotation.z);
+    const scalar_t cx = trig_cos(view_transform->rotation.x);
+    const scalar_t cy = trig_cos(view_transform->rotation.y);
+    const scalar_t cz = trig_cos(view_transform->rotation.z);
+    const scalar_t sx_sz = scalar_mul(sx, sz);
+    const scalar_t sx_cy = scalar_mul(sx, cy);
+    const scalar_t sx_cz = scalar_mul(sx, cz);
+    const scalar_t cx_sz = scalar_mul(cx, sz);
+    const scalar_t cx_cy = scalar_mul(cx, cy);
+    const scalar_t cx_cz = scalar_mul(cx, cz);
+    const scalar_t sx_sy_sz = scalar_mul(sx_sz, sy);
+    const scalar_t sx_sy_cz = scalar_mul(sx_cz, sy);
+    const scalar_t cx_sy_cz = scalar_mul(cx_cz, sy);
+    const scalar_t cx_sy_sz = scalar_mul(cx_sz, sy);
+
+    // rotation - construct final rotation matrix
+    view_matrix.val[0][0] = SCALAR_TO_F12(cx_cz); view_matrix.val[0][1] = SCALAR_TO_F12(sx_sy_cz - cx_sz); view_matrix.val[0][2] = SCALAR_TO_F12(cx_sy_cz + sx_sz);
+    view_matrix.val[1][0] = SCALAR_TO_F12(cx_sz); view_matrix.val[1][1] = SCALAR_TO_F12(sx_sy_sz + cx_cz); view_matrix.val[1][2] = SCALAR_TO_F12(cx_sy_sz - sx_cz);
+    view_matrix.val[2][0] = SCALAR_TO_F12(-sy);   view_matrix.val[2][1] = SCALAR_TO_F12(sx_cy);            view_matrix.val[2][2] = SCALAR_TO_F12(cx_cy);
+    GTE_CTRL_SET_IMM(GTE_CTRL_RT11RT12, view_matrix.u32[0]);
+    GTE_CTRL_SET_IMM(GTE_CTRL_RT13RT21, view_matrix.u32[1]);
+    GTE_CTRL_SET_IMM(GTE_CTRL_RT22RT23, view_matrix.u32[2]);
+    GTE_CTRL_SET_IMM(GTE_CTRL_RT31RT32, view_matrix.u32[3]);
+    GTE_CTRL_SET_IMM(GTE_CTRL_RT33,     view_matrix.u32[4]);
 }
 
 void renderer_clear_fb(pixel32_t color) {
