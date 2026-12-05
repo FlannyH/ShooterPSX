@@ -159,7 +159,10 @@ void renderer_init(void) {
     set_enable_display(0);
     renderer_psx_clear_vram((svec2_t){0, 0}, (svec2_t){1023, 511}, (pixel32_t){0, 0, 0, 255});
     init_vsync();
-    texture_pool_init(0, 512, 0, 512);
+    texture_pool_init(0, 512, 0, 256);
+    texture_pool_init(1, 512, 256, 256);
+    texture_pool_init(2, 768, 0, 256);
+    texture_pool_init(3, 768, 256, 256);
 }
 
 void renderer_begin_frame(void) {
@@ -336,25 +339,51 @@ void renderer_upload_texture(const texture_cpu_t* texture, int index, texture_ca
     if (texture->bits_per_pixel == 8) width /= 2;
     else if (texture->bits_per_pixel == 4) width /= 4;
 
-    // Allocate texture and palette in VRAM
-    int texture_id = texture_pool_alloc(0, width, height);
-#ifdef _DEBUG
+    // Allocate texture and palette in VRAM, nudging certain formats to certain pools if possible
+    int texture_id = -1;
+    int texture_pool_id = -1;
+    int palette_id = -1;
+    int palette_pool_id = -1;
+
+    int priorities_default[] = {0, 1, 2, 3};
+    int priorities_small[] = {2, 1, 0, 3};
+    int priorities_palette[] = {3, 2, 1, 0};
+
+    int* priority_set = priorities_default;
+    if ((width <= 64) || (width <= 64)) {
+        priority_set = priorities_small;
+    }
+
+    int pool_id = -1;
+    for (int pool_id = 0; pool_id < 4; ++pool_id) {
+        texture_id = texture_pool_alloc(priority_set[pool_id], width, height);
+        if (texture_id >= 0) {
+            texture_pool_id = priority_set[pool_id];
+            break;
+        }
+    }
+
     if (texture_id < 0) {
         printf("[ERROR] Failed to allocate %i bit texture with index %i and resolution (%ix%i)\n", texture->bits_per_pixel, index, texture->width ? texture->width : 256, height);
         return;
     }
-#endif
-    int palette_id = texture_pool_alloc(0, (1 << texture->bits_per_pixel), texture->palette_count);
-#ifdef _DEBUG
+
+    for (int pool_id = 0; pool_id < 4; ++pool_id) {
+        palette_id = texture_pool_alloc(priorities_palette[pool_id], (1 << texture->bits_per_pixel), texture->palette_count);
+        if (palette_id >= 0) {
+            palette_pool_id = priorities_palette[pool_id];
+            break;
+        }
+    }
+
     if (palette_id < 0) {
         printf("[ERROR] Failed to allocate palette\n");
         return;
     }
-#endif
 
     // Upload texture pixels to VRAM
-    const rect_t texture_rect = texture_pool_rect(0, texture_id);
-    const rect_t palette_rect = texture_pool_rect(0, palette_id);
+    const rect_t texture_rect = texture_pool_rect(texture_pool_id, texture_id);
+    const rect_t palette_rect = texture_pool_rect(palette_pool_id, palette_id);
     LoadImage((RECT*)&texture_rect, (uint32_t*)texture->data);
     LoadImage((RECT*)&palette_rect, (uint32_t*)texture->palette);
     DrawSync(0);
@@ -363,9 +392,7 @@ void renderer_upload_texture(const texture_cpu_t* texture, int index, texture_ca
     /*if (texture->bits_per_pixel == 16)*/ uint16_t texture_mode = 2;
     if (texture->bits_per_pixel == 8) texture_mode = 1;
     else if (texture->bits_per_pixel == 4) texture_mode = 0;
-    #ifdef _DEBUG
     else printf("[WARN] texture->bits_per_pixel: got %i, expected 4, 8, or 16\n", texture->bits_per_pixel);
-    #endif
 
     // Store texture metadata
     uint32_t offset_u = texture_rect.x;
@@ -379,9 +406,9 @@ void renderer_upload_texture(const texture_cpu_t* texture, int index, texture_ca
 		.height = texture->height,
         .pool_offset_u = (uint8_t)(offset_u & 0xFF),
         .pool_offset_v = (uint8_t)(texture_rect.y & 0xFF),
-        .texture_pool_id = 0,
+        .texture_pool_id = texture_pool_id,
         .texture_entry_id = texture_id,
-        .palette_pool_id = 3,
+        .palette_pool_id = palette_pool_id,
         .palette_entry_id = palette_id,
         .allocated = 1,
         .average_color = texture->avg_color,
