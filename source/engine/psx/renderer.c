@@ -6,6 +6,7 @@
 #include "hardware/dma.h"
 #include "hardware/gpu.h"
 #include "hardware/irq.h"
+#include "hardware/timer.h"
 #include "hardware/kernel_b.h"
 #include "hardware/kernel_sys.h"
 
@@ -42,7 +43,11 @@ video_mode_t video_mode = {.bits = {
 
 int event_vblank = -1;
 int frame_counter = 0;
+int hblank_counter_coarse = 0;
+int hblank_counter_prev = 0;
 int frames_to_blank = 2;
+
+scalar_t curr_dt = SCALAR(1.0 / 30.0);
 
 texture_entry_t textures_level[MAX_TEXTURE_COUNT] = {0};
 texture_entry_t textures_entity[MAX_TEXTURE_COUNT] = {0};
@@ -54,6 +59,10 @@ void vblank_callback(void) {
     ++frame_counter;
 }
 
+void hblank_overflow_callback(void) {
+    hblank_counter_coarse++;
+}
+
 void wait_for_vsync() {
     if (event_vblank != -1) kernel_wait_event(event_vblank);
 }
@@ -62,6 +71,13 @@ void init_vsync(void) {
     kernel_enter_critical_section(); // we must not interrupt the cpu during the sacred rituals
     event_vblank = kernel_open_event(0xF2000003, 0x0002, 0x2000, 0);
     if (event_vblank != -1) kernel_enable_event(event_vblank);
+    kernel_exit_critical_section();
+}
+
+void init_time(void) {
+    TIMER_MODE(1) = TIMER_SYNC_ENABLE | TIMER_USE_HBLANK | TIMER_IRQ_AFTER_OVERFLOW | TIMER_IRQ_REPEAT;
+    kernel_enter_critical_section();
+	InterruptCallback(IRQ_CHN_TIMER1, &hblank_overflow_callback); // todo(irq_handling): desc: switch away from psn00b's irq handling
     kernel_exit_critical_section();
 }
 
@@ -159,6 +175,7 @@ void renderer_init(void) {
     set_enable_display(0);
     renderer_psx_clear_vram((svec2_t){0, 0}, (svec2_t){1023, 511}, (pixel32_t){0, 0, 0, 255});
     init_vsync();
+    init_time();
     texture_pool_init(0, 512, 0, 256);
     texture_pool_init(1, 512, 256, 256);
     texture_pool_init(2, 768, 0, 256);
@@ -177,8 +194,8 @@ void renderer_end_frame(void) {
     renderer_tick_fade();
 
     // finish the currently rendering frame (fb_drawing, ord_tbl_being_read)
-    gpu_sync();
     wait_for_vsync();
+    gpu_sync();
 
     // poke the gpu to have it scan out the newly rendered frame
     if (frames_to_blank > 0) {
@@ -440,8 +457,16 @@ video_mode_t renderer_get_video_mode(void) {
     return video_mode;
 }
 
+#define HBLANKS_PER_SECOND ((15734 + 15625) / 2)
+
 scalar_t renderer_delta_time(dt_flags_t flags) {
-    return SCALAR(0.016);
+    if (flags == DT_TICK) {
+        const int hblank_counter_curr = (hblank_counter_coarse * 65536) + TIMER_COUNT(1);
+        const int delta = hblank_counter_curr - hblank_counter_prev;
+        hblank_counter_prev = hblank_counter_curr;
+        curr_dt = (scalar_t)(((int64_t)delta * ONE) / HBLANKS_PER_SECOND);
+    }
+    return curr_dt;
 }
 
 int renderer_should_close(void) {
