@@ -82,6 +82,7 @@ void state_update_in_game(scalar_t dt) {
 	camera_transform.position.y += scalar_mul((ONE * (random_u32() & 0xFF)) / 256, state.in_game.screen_shake_intensity_position);
 	camera_transform.position.z += scalar_mul((ONE * (random_u32() & 0xFF)) / 256, state.in_game.screen_shake_intensity_position);
 	renderer_begin_frame();
+	renderer_clear_fb((pixel32_t){0, 8, 16});
 
 #ifdef BENCHMARK_MODE
     benchmark_mode();
