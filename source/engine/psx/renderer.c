@@ -351,10 +351,34 @@ void renderer_draw_2d_quad(vec2_t tl, vec2_t tr, vec2_t bl, vec2_t br, vec2_t uv
 }
 
 void renderer_draw_2d_line(vec2_t v0, vec2_t v1, pixel32_t color, int depth) {
-    (void)v0;
-    (void)v1;
-    (void)color;
-    (void)depth;
+    const int biased_depth = depth + depth_bias;
+    if (biased_depth < 0 || biased_depth >= ORD_TBL_LENGTH) return;
+
+    if (video_mode.bits.ntsc0_pal1 == 0) {
+        v0.y -= SCALAR(16);
+        v1.y -= SCALAR(16);
+    }
+
+    uint32_t* line = next_primitive;
+    next_primitive += 4;
+
+    line[0] = as_u32(&(gpu_packet_t){
+        .next = ord_tbl[fb_drawing][biased_depth].next,
+        .length = 3
+    });
+    line[1] = as_u32(&(gpu_cmd_gp0_line_t){
+        .color = {color.r, color.g, color.b},
+        .semi_transparent = 0,
+        .polyline = 0,
+        .gouraud_shaded = 0,
+        .gp0_type = GPU_CMD_GP0_LINE,
+    });
+    line[2] = as_u32(&(gpu_vertex_t){(v0.x / ONE) + (res_x / 2), (v0.y / ONE) + (res_y / 2)});
+    line[3] = as_u32(&(gpu_vertex_t){(v1.x / ONE) + (res_x / 2), (v1.y / ONE) + (res_y / 2)});
+    ord_tbl[fb_drawing][biased_depth] = (gpu_packet_t) {
+        .next = (uint32_t)&line[0],
+        .length = 0,
+    };
 }
 
 void renderer_apply_fade(scalar_t fade_level) {
