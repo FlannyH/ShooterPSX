@@ -13,7 +13,9 @@
 
 void *InterruptCallback(int irq, void (*func)(void)); // todo(irq_handling): desc: switch away from psn00b's irq handling
 
-#define ORD_TBL_LENGTH 4096
+#define ORD_TBL_CAPACITY 4096
+#define ORD_TBL_RESERVED_SLOTS 1
+#define ORD_TBL_LENGTH ((ORD_TBL_CAPACITY) - (ORD_TBL_RESERVED_SLOTS))
 
 #if FRAC_BITS > 12
 #define SCALAR_TO_F12(val) ((val) >> (FRAC_BITS - 12))
@@ -28,7 +30,7 @@ typedef struct {
 
 framebuffer_t framebuffers[2] = {0};
 
-gpu_packet_t ord_tbl[2][ORD_TBL_LENGTH] = {0};
+gpu_packet_t ord_tbl[2][ORD_TBL_CAPACITY] = {0};
 
 // from the gpu side
 int fb_presenting = -1; // which framebuffer is the gpu currently scanning out to the tv, -1 = no frame ready yet
@@ -104,27 +106,34 @@ void set_framebuffer(int index, gpu_vertex_t top_left, gpu_vertex_t size) {
 }
 
 void trans_to_draw_buffer(uint32_t index) {
-    wait_for_gp0_ready();
-    GPU_GP0 = as_u32(&(gpu_cmd_gp0_draw_area_t){
+    uint32_t* transition = next_primitive;
+    next_primitive += 4;
+    transition[0] = as_u32(&(gpu_packet_t){
+        .next = ord_tbl[fb_drawing][ORD_TBL_CAPACITY - 1].next,
+        .length = 3
+    });
+    transition[1] = as_u32(&(gpu_cmd_gp0_draw_area_t){
         .x              = (unsigned long)framebuffers[index].top_left.x,
         .y              = (unsigned long)framebuffers[index].top_left.y,
         .attribute_type = CMD_ATTRIBUTE_DRAW_AREA_TOP_LEFT,
         .gp0_type       = GPU_CMD_GP0_ENV,
     });
-    wait_for_gp0_ready();
-    GPU_GP0 = as_u32(&(gpu_cmd_gp0_draw_area_t){
+    transition[2] = as_u32(&(gpu_cmd_gp0_draw_area_t){
         .x              = (unsigned long)(framebuffers[index].top_left.x + framebuffers[index].size.x - 1),
         .y              = (unsigned long)(framebuffers[index].top_left.y + framebuffers[index].size.y - 1),
         .attribute_type = CMD_ATTRIBUTE_DRAW_AREA_BOTTOM_RIGHT,
         .gp0_type       = GPU_CMD_GP0_ENV,
     });
-    wait_for_gp0_ready();
-    GPU_GP0 = as_u32(&(gpu_cmd_gp0_draw_offset_t){
+    transition[3] = as_u32(&(gpu_cmd_gp0_draw_offset_t){
         .x              = (int32_t)(framebuffers[index].top_left.x),
         .y              = (int32_t)(framebuffers[index].top_left.y),
         .attribute_type = CMD_ATTRIBUTE_DRAW_OFFSET,
         .gp0_type       = GPU_CMD_GP0_ENV,
     });
+    ord_tbl[fb_drawing][ORD_TBL_CAPACITY - 1] = (gpu_packet_t) {
+        .next = (uint32_t)&transition[0],
+        .length = 0,
+    };
 }
 
 void trans_to_present_buffer(uint32_t index) {
@@ -159,8 +168,8 @@ void gpu_sync(void) {
 void clear_ord_tbl(int index) {
     if (index < 0 || index >= 2) return;
     DMA_CONTROL |= DMA_CHANNEL_ENABLE(DMA_OTC);
-    DMA_BASE_ADDR(DMA_OTC) = (uint32_t)&ord_tbl[index][ORD_TBL_LENGTH-1];
-    DMA_BLOCK_CONTROL(DMA_OTC) = ORD_TBL_LENGTH;
+    DMA_BASE_ADDR(DMA_OTC) = (uint32_t)&ord_tbl[index][ORD_TBL_CAPACITY-1];
+    DMA_BLOCK_CONTROL(DMA_OTC) = ORD_TBL_CAPACITY;
     DMA_CHANNEL_CONTROL(DMA_OTC) = (DMA_TO_RAM | DMA_START | DMA_FORCE_START | DMA_TO_DEVICE | DMA_BURST_MODE);
     while (DMA_CHANNEL_CONTROL(DMA_OTC) & DMA_BUSY) NOP();
 }
@@ -172,7 +181,7 @@ void start_ord_tbl_dma(int index) {
         .gp1_type = GPU_CMD_GP1_DMA_DIRECTION
     });
     DMA_CONTROL |= DMA_CHANNEL_ENABLE(DMA_GPU);
-    DMA_BASE_ADDR(DMA_GPU) = (uint32_t)&ord_tbl[index][ORD_TBL_LENGTH-1];
+    DMA_BASE_ADDR(DMA_GPU) = (uint32_t)&ord_tbl[index][ORD_TBL_CAPACITY-1];
     DMA_CHANNEL_CONTROL(DMA_GPU) = (DMA_LINKED_LIST_MODE | DMA_START | DMA_TO_DEVICE);
 }
 
@@ -180,6 +189,7 @@ void renderer_init(void) {
     res_x = 512;
     res_y = 240;
     reset_gpu();
+    reset_gte(res_x, res_y, ORD_TBL_LENGTH);
     set_video_output(res_x, res_y, video_mode.bits.ntsc0_pal1);
     set_framebuffer(0, (gpu_vertex_t){0, 0}, (gpu_vertex_t){res_x, res_y});
     set_framebuffer(1, (gpu_vertex_t){0, res_y}, (gpu_vertex_t){res_x, res_y});
@@ -199,6 +209,7 @@ void renderer_begin_frame(void) {
     next_primitive = &primitive_buffer_on_temp_stack[ord_tbl_to_fill * ((128 * KiB) / sizeof(uint32_t))];
     renderer_set_depth_bias(0);
     clear_ord_tbl(ord_tbl_to_fill);
+    trans_to_draw_buffer(fb_drawing);
 }
 
 void renderer_end_frame(void) {
@@ -207,6 +218,11 @@ void renderer_end_frame(void) {
     // finish the currently rendering frame (fb_drawing, ord_tbl_being_read)
     wait_for_vsync();
     gpu_sync();
+
+    // send the newly created command list to the gpu via dma
+    ord_tbl_being_read = ord_tbl_to_fill;
+    ord_tbl_to_fill = (ord_tbl_to_fill + 1) % 2;
+    start_ord_tbl_dma(ord_tbl_being_read);
 
     // poke the gpu to have it scan out the newly rendered frame
     if (frames_to_blank > 0) {
@@ -220,12 +236,6 @@ void renderer_end_frame(void) {
     fb_presenting = fb_drawing;
     fb_drawing = (fb_drawing + 1) % 2;
     trans_to_present_buffer(fb_presenting);
-    trans_to_draw_buffer(fb_drawing);
-
-    // send the newly created command list to the gpu via dma
-    ord_tbl_being_read = ord_tbl_to_fill;
-    ord_tbl_to_fill = (ord_tbl_to_fill + 1) % 2;
-    start_ord_tbl_dma(ord_tbl_being_read);
 }
 
 void renderer_set_view(const transform_t* view_transform) {
