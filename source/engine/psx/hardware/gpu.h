@@ -64,6 +64,7 @@ typedef struct {
 #define GPU_CMD_GP1_READ_GPU_REGISTER  0x10
 #define GPU_CMD_GP1_SET_VRAM_SIZE1     0x20
 
+#define CMD_MISC_NOP         0
 #define CMD_MISC_CLEAR_CACHE 1
 #define CMD_MISC_FILL_RECT   2
 
@@ -125,7 +126,7 @@ typedef struct {
     uint16_t semi_transparency      : 2; // 0: average, 1: additive, 2: subtractive, 3: 25% additive
     uint16_t color_depth            : 2; // 0: 4-bit indexed, 1: 8-bit indexed, 2: 15-bit direct, 3: ???
     uint16_t enable_dither          : 1; // only used in separate texpage primitive
-    uint16_t draw_to_display_buffer : 1; // only used in separate texpage primitive
+    uint16_t draw_to_display_area   : 1; // only used in separate texpage primitive
     uint16_t y_by_512               : 1; // only useful if you have 2 MB VRAM
     uint16_t flip_x                 : 1; // only used in separate texpage primitive
     uint16_t flip_y                 : 1; // only used in separate texpage primitive

@@ -13,10 +13,6 @@
 
 void *InterruptCallback(int irq, void (*func)(void)); // todo(irq_handling): desc: switch away from psn00b's irq handling
 
-#define ORD_TBL_CAPACITY 4096
-#define ORD_TBL_RESERVED_SLOTS 1
-#define ORD_TBL_LENGTH ((ORD_TBL_CAPACITY) - (ORD_TBL_RESERVED_SLOTS))
-
 #if FRAC_BITS > 12
 #define SCALAR_TO_F12(val) ((val) >> (FRAC_BITS - 12))
 #else

@@ -16,6 +16,7 @@ int pc_file_size(int file_handle) {
 void file_init(const char* path) {
     (void)path;
     pc_init();
+    // todo(pcdrv_stop_cd): desc: pdcrive stop cd spinning to spare the motor
 }
 
 int file_read(const char* path, uint32_t** destination, size_t* size, int on_stack, stack_t stack) {

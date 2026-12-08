@@ -21,7 +21,9 @@ extern "C" {
 
 #include <stdint.h>
 
-#define ORD_TBL_LENGTH 4096
+#define ORD_TBL_CAPACITY 4096
+#define ORD_TBL_RESERVED_SLOTS 1
+#define ORD_TBL_LENGTH ((ORD_TBL_CAPACITY) - (ORD_TBL_RESERVED_SLOTS))
 #define RES_Y_PAL 256
 #define RES_Y_NTSC 240
 #define N_SECTIONS_PLAYER_CAN_BE_IN_AT_ONCE 4
