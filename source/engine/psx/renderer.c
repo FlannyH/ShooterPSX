@@ -22,14 +22,14 @@ void *InterruptCallback(int irq, void (*func)(void)); // todo(irq_handling): des
 typedef struct {
     gpu_vertex_t top_left;
     gpu_vertex_t size;
+    uint32_t pre_frame[4];
 } framebuffer_t;
 
 framebuffer_t framebuffers[2] = {0};
-
 gpu_packet_t ord_tbl[2][ORD_TBL_CAPACITY] = {0};
 
 // from the gpu side
-int fb_presenting = -1; // which framebuffer is the gpu currently scanning out to the tv, -1 = no frame ready yet
+int fb_present_next = -1; // which framebuffer is the gpu currently scanning out to the tv, -1 = no frame ready yet
 int fb_drawing = 0; // which framebuffer is the gpu currently drawing to
 
 // from the cpu side
@@ -99,35 +99,34 @@ void set_framebuffer(int index, gpu_vertex_t top_left, gpu_vertex_t size) {
     framebuffers[index].size.y     = size.y;
     framebuffers[index].top_left.x = top_left.x;
     framebuffers[index].top_left.y = top_left.y;
-}
-
-void trans_to_draw_buffer(uint32_t index) {
-    uint32_t* transition = next_primitive;
-    next_primitive += 4;
-    transition[0] = as_u32(&(gpu_packet_t){
-        .next = ord_tbl[fb_drawing][ORD_TBL_CAPACITY - 1].next,
-        .length = 3
-    });
-    transition[1] = as_u32(&(gpu_cmd_gp0_draw_area_t){
+    framebuffers[index].pre_frame[0] = 0x00FFFFFF;
+    framebuffers[index].pre_frame[1] = as_u32(&(gpu_cmd_gp0_draw_area_t){
         .x              = (unsigned long)framebuffers[index].top_left.x,
         .y              = (unsigned long)framebuffers[index].top_left.y,
         .attribute_type = CMD_ATTRIBUTE_DRAW_AREA_TOP_LEFT,
         .gp0_type       = GPU_CMD_GP0_ENV,
     });
-    transition[2] = as_u32(&(gpu_cmd_gp0_draw_area_t){
+    framebuffers[index].pre_frame[2] = as_u32(&(gpu_cmd_gp0_draw_area_t){
         .x              = (unsigned long)(framebuffers[index].top_left.x + framebuffers[index].size.x - 1),
         .y              = (unsigned long)(framebuffers[index].top_left.y + framebuffers[index].size.y - 1),
         .attribute_type = CMD_ATTRIBUTE_DRAW_AREA_BOTTOM_RIGHT,
         .gp0_type       = GPU_CMD_GP0_ENV,
     });
-    transition[3] = as_u32(&(gpu_cmd_gp0_draw_offset_t){
+    framebuffers[index].pre_frame[3] = as_u32(&(gpu_cmd_gp0_draw_offset_t){
         .x              = (int32_t)(framebuffers[index].top_left.x),
         .y              = (int32_t)(framebuffers[index].top_left.y),
         .attribute_type = CMD_ATTRIBUTE_DRAW_OFFSET,
         .gp0_type       = GPU_CMD_GP0_ENV,
     });
-    ord_tbl[fb_drawing][ORD_TBL_CAPACITY - 1] = (gpu_packet_t) {
-        .next = (uint32_t)&transition[0],
+}
+
+void trans_to_draw_buffer(uint32_t index) {
+    framebuffers[index].pre_frame[0] = as_u32(&(gpu_packet_t){
+        .next = ord_tbl[ord_tbl_to_fill][ORD_TBL_CAPACITY - 1].next,
+        .length = 3
+    });
+    ord_tbl[ord_tbl_to_fill][ORD_TBL_CAPACITY - 1] = (gpu_packet_t) {
+        .next = (uint32_t)&framebuffers[index].pre_frame[0],
         .length = 0,
     };
 }
@@ -212,15 +211,19 @@ void renderer_end_frame(void) {
     renderer_tick_fade();
 
     // finish the currently rendering frame (fb_drawing, ord_tbl_being_read)
-    wait_for_vsync();
     gpu_sync();
+    wait_for_vsync();
+
+    // poke the gpu to have it scan out the newly rendered frame
+    trans_to_present_buffer(fb_present_next);
+    fb_present_next = fb_drawing;
+    fb_drawing = (fb_drawing + 1) % 2;
 
     // send the newly created command list to the gpu via dma
     ord_tbl_being_read = ord_tbl_to_fill;
     ord_tbl_to_fill = (ord_tbl_to_fill + 1) % 2;
     start_ord_tbl_dma(ord_tbl_being_read);
 
-    // poke the gpu to have it scan out the newly rendered frame
     if (frames_to_blank > 0) {
         set_enable_display(0);
         frames_to_blank--;
@@ -229,9 +232,6 @@ void renderer_end_frame(void) {
         set_enable_display(1);
         frames_to_blank--;
     }
-    fb_presenting = fb_drawing;
-    fb_drawing = (fb_drawing + 1) % 2;
-    trans_to_present_buffer(fb_presenting);
 }
 
 void renderer_set_view(const transform_t* view_transform) {
@@ -273,7 +273,7 @@ void renderer_clear_fb(pixel32_t color) {
     uint32_t* fill = next_primitive;
     next_primitive += 4;
     fill[0] = as_u32(&(gpu_packet_t){
-        .next = ord_tbl[fb_drawing][ORD_TBL_LENGTH - 1].next,
+        .next = ord_tbl[ord_tbl_to_fill][ORD_TBL_LENGTH - 1].next,
         .length = 3
     });
     fill[1] = as_u32(&(gpu_cmd_gp0_misc_t){
@@ -289,7 +289,7 @@ void renderer_clear_fb(pixel32_t color) {
         .x = (int16_t)(framebuffers[fb_drawing].size.x),
         .y = (int16_t)(framebuffers[fb_drawing].size.y),
     });
-    ord_tbl[fb_drawing][ORD_TBL_LENGTH - 1] = (gpu_packet_t) {
+    ord_tbl[ord_tbl_to_fill][ORD_TBL_LENGTH - 1] = (gpu_packet_t) {
         .next = (uint32_t)&fill[0],
         .length = 0,
     };
@@ -320,7 +320,7 @@ void renderer_draw_2d_quad(vec2_t tl, vec2_t tr, vec2_t bl, vec2_t br, vec2_t uv
 
     // insert new packet into ordering table
     quad[0] = as_u32(&(gpu_packet_t){
-        .next = ord_tbl[fb_drawing][biased_depth].next,
+        .next = ord_tbl[ord_tbl_to_fill][biased_depth].next,
         .length = 9
     });
     quad[1] = as_u32(&(gpu_cmd_gp0_polygon_t){
@@ -340,7 +340,7 @@ void renderer_draw_2d_quad(vec2_t tl, vec2_t tr, vec2_t bl, vec2_t br, vec2_t uv
     quad[7] = as_u32(&(gpu_uv_t){.u = (uv_tl.x / ONE) + entry->pool_offset_u, .v = (uv_br.y / ONE) + entry->pool_offset_v});
     quad[8] = as_u32(&(gpu_vertex_t){br.x / ONE, br.y / ONE});
     quad[9] = as_u32(&(gpu_uv_t){.u = (uv_br.x / ONE) + entry->pool_offset_u, .v = (uv_br.y / ONE) + entry->pool_offset_v});
-    ord_tbl[fb_drawing][biased_depth] = (gpu_packet_t) {
+    ord_tbl[ord_tbl_to_fill][biased_depth] = (gpu_packet_t) {
         .next = (uint32_t)&quad[0],
         .length = 0,
     };
@@ -359,7 +359,7 @@ void renderer_draw_2d_line(vec2_t v0, vec2_t v1, pixel32_t color, int depth) {
     next_primitive += 4;
 
     line[0] = as_u32(&(gpu_packet_t){
-        .next = ord_tbl[fb_drawing][biased_depth].next,
+        .next = ord_tbl[ord_tbl_to_fill][biased_depth].next,
         .length = 3
     });
     line[1] = as_u32(&(gpu_cmd_gp0_line_t){
@@ -371,7 +371,7 @@ void renderer_draw_2d_line(vec2_t v0, vec2_t v1, pixel32_t color, int depth) {
     });
     line[2] = as_u32(&(gpu_vertex_t){(v0.x / ONE) + (res_x / 2), (v0.y / ONE) + (res_y / 2)});
     line[3] = as_u32(&(gpu_vertex_t){(v1.x / ONE) + (res_x / 2), (v1.y / ONE) + (res_y / 2)});
-    ord_tbl[fb_drawing][biased_depth] = (gpu_packet_t) {
+    ord_tbl[ord_tbl_to_fill][biased_depth] = (gpu_packet_t) {
         .next = (uint32_t)&line[0],
         .length = 0,
     };
@@ -386,18 +386,38 @@ void renderer_apply_fade(scalar_t fade_level) {
 
     uint32_t* rectangle = next_primitive;
     next_primitive += 4;
-
     rectangle[0] = as_u32(&(gpu_packet_t){
-        .next = ord_tbl[fb_drawing][0].next,
-        .length = 4,
+        .next = ord_tbl[ord_tbl_to_fill][0].next,
+        .length = 3,
     });
-    rectangle[1] = as_u32(&(gpu_cmd_gp0_tex_page_t){
+    rectangle[1] = as_u32(&(gpu_cmd_gp0_rectangle_t){
+        .color               = {fade, fade, fade},
+        .ignore_vertex_color = 1,
+        .semi_transparent    = 1,
+        .textured            = 0,
+        .size                = 0,
+        .gp0_type            = GPU_CMD_GP0_RECT,
+    });
+    rectangle[2] = as_u32(&(gpu_vertex_t){0, 0});
+    rectangle[3] = as_u32(&(gpu_vertex_t){framebuffers[fb_drawing].size.x, framebuffers[fb_drawing].size.y});
+    ord_tbl[ord_tbl_to_fill][0] = (gpu_packet_t) {
+        .next = (uint32_t)&rectangle[0],
+        .length = 0,
+    };
+
+    uint32_t* tex_page = next_primitive;
+    next_primitive += 8;
+    tex_page[0] = as_u32(&(gpu_packet_t){
+        .next = ord_tbl[ord_tbl_to_fill][0].next,
+        .length = 1,
+    });
+    tex_page[1] = as_u32(&(gpu_cmd_gp0_tex_page_t){
         .tex_page = (gpu_tex_page_t){
             .x_by_64 = 0,
             .y_by_256 = 0,
             .semi_transparency = 2,
-            .enable_dither = 1,
-            .draw_to_display_buffer = 0,
+            .enable_dither = 0,
+            .draw_to_display_area = 0,
             .y_by_512 = 0,
             .flip_x = 0,
             .flip_y = 0,
@@ -406,18 +426,8 @@ void renderer_apply_fade(scalar_t fade_level) {
         .attribute_type = CMD_ATTRIBUTE_TEX_PAGE,
         .gp0_type = GPU_CMD_GP0_ENV,
     });
-    rectangle[2] = as_u32(&(gpu_cmd_gp0_rectangle_t){
-        .color               = {fade, fade, fade},
-        .ignore_vertex_color = 0,
-        .semi_transparent    = 1,
-        .textured            = 0,
-        .size                = 0,
-        .gp0_type            = GPU_CMD_GP0_RECT,
-    });
-    rectangle[3] = as_u32(&(gpu_vertex_t){0, 0});
-    rectangle[4] = as_u32(&(gpu_vertex_t){res_x, res_y});
-    ord_tbl[fb_drawing][0] = (gpu_packet_t) {
-        .next = (uint32_t)&rectangle[0],
+    ord_tbl[ord_tbl_to_fill][0] = (gpu_packet_t) {
+        .next = (uint32_t)&tex_page[0],
         .length = 0,
     };
 }
