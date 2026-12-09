@@ -1,6 +1,6 @@
-#include "../mesh.h"
-
+#include "mesh.h"
 #include "renderer.h"
+#include "../mesh.h"
 #include "../renderer.h"
 #include "../memory.h"
 #include "../common.h"
@@ -56,12 +56,8 @@ model_t* model_load(const char* path, int on_stack, stack_t stack, texture_categ
 
         // Allocate memory for mesh name
         char* string = NULL;
-        if (on_stack) {
-            string = mem_stack_alloc(mesh_name_length + 1, stack);
-        }
-        else {
-            string = mem_dynamic_alloc(mesh_name_length + 1, MEM_CAT_MODEL, path);
-        }
+        if (on_stack) string = mem_stack_alloc(mesh_name_length + 1, stack);
+        else          string = mem_dynamic_alloc(mesh_name_length + 1, MEM_CAT_MODEL, path);
 
         // Copy the data into it
         for (size_t i = 0; i < mesh_name_length; ++i) {
@@ -87,60 +83,126 @@ model_t* model_load(const char* path, int on_stack, stack_t stack, texture_categ
         // Pre-allocate the GPU primitive buffers - let's hope this fits!
         const size_t n_tris = model->meshes[mesh_id].n_triangles;
         const size_t n_quads = model->meshes[mesh_id].n_quads;
+        const size_t n_verts = (n_tris * 3) + (n_quads * 4);
+        const size_t triangle_length = 9; // 3x color position uv
+        const size_t quad_length = 12; // 4x color position uv
+
         if (on_stack) {
             for (int i = 0; i < 2; ++i) {
-                model->meshes[mesh_id].tex_tris[i] = mem_stack_alloc(n_tris * sizeof(POLY_GT3), stack);
-                model->meshes[mesh_id].tex_quads[i] = mem_stack_alloc(n_quads * sizeof(POLY_GT4), stack);
+                model->meshes[mesh_id].tex_tris[i] = mem_stack_alloc(n_tris * triangle_length, stack);
+                model->meshes[mesh_id].tex_quads[i] = mem_stack_alloc(n_quads * quad_length, stack);
             }
-            model->meshes[mesh_id].vtx_pos_and_size = mem_stack_alloc((n_tris * 3 + n_quads * 4) * sizeof(aligned_position_t), stack);
+            model->meshes[mesh_id].vtx_pos_and_size = mem_stack_alloc(n_verts * sizeof(aligned_position_t), stack);
         }
         else {
             for (int i = 0; i < 2; ++i) {
                 model->meshes[mesh_id].tex_tris[i] = mem_dynamic_alloc(n_tris * sizeof(POLY_GT3), MEM_CAT_MESH, path);
                 model->meshes[mesh_id].tex_quads[i] = mem_dynamic_alloc(n_quads * sizeof(POLY_GT4), MEM_CAT_MESH, path);
             }
-            model->meshes[mesh_id].vtx_pos_and_size = mem_dynamic_alloc((n_tris * 3 + n_quads * 4) * sizeof(aligned_position_t), MEM_CAT_MESH, path);
+            model->meshes[mesh_id].vtx_pos_and_size = mem_dynamic_alloc(n_verts * sizeof(aligned_position_t), MEM_CAT_MESH, path);
         }
 
+        // Find unique vertices to save on GTE transformations later
         const vertex_3d_t* verts = &vertex_data[mesh_descriptions[mesh_id].vertex_start];
 
-        size_t vert_index = 0;
-        for (size_t poly_index = 0; poly_index < n_tris; ++poly_index) {
-            const vertex_3d_t* vertices = &verts[vert_index];
-            for (int i = 0; i < 2; ++i) {
-                if (vertices[0].tex_id == 254) continue;
-                POLY_GT3* tex_prim = &model->meshes[mesh_id].tex_tris[i][poly_index];
-                precompute_tex_triangle(tex_prim, vertices, tex_category);
-            }
-            for (int i = 0; i < 3; ++i) {
-                model->meshes[mesh_id].vtx_pos_and_size[vert_index + i] = (aligned_position_t) {
-                    .x = vertices[i].x,
-                    .y = vertices[i].y,
-                    .z = vertices[i].z,
-                    .poly_size = vertices[1].tex_id, // second vertex tex_id is polygon size, used for subdiv
-                    .tex_id = verts[0].tex_id // first vertex tex_id is texture index
-                };
-            }
-            vert_index += 3;
+        // sort vertices by their position
+        uint16_t* indices = mem_stack_alloc(n_verts * sizeof(uint16_t), STACK_TEMP);
+        for (size_t i = 0; i < n_verts; ++i) {
+            indices[i] = i;
         }
-        for (size_t poly_index = 0; poly_index < n_quads; ++poly_index) {
-            const vertex_3d_t* vertices = &verts[vert_index];
-            for (int i = 0; i < 2; ++i) {
-                if (vertices[0].tex_id == 254) continue;
-                POLY_GT4* tex_prim = &model->meshes[mesh_id].tex_quads[i][poly_index];
-                precompute_tex_quad(tex_prim, vertices, tex_category);
+        int swaps = 0;
+        do {
+            swaps = 0;
+            for (size_t i = 1; i < n_verts; ++i) {
+                const aligned_position_t pos1 = {.x = verts[indices[i]].x, .y = verts[indices[i]].y, .z = verts[indices[i]].z, 0};
+                const aligned_position_t pos0 = {.x = verts[indices[i-1]].x, .y = verts[indices[i-1]].y, .z = verts[indices[i-1]].z, 0};
+                const uint64_t key1 = (((uint64_t)pos1.vz << 32) | pos1.vxy);
+                const uint64_t key0 = (((uint64_t)pos0.vz << 32) | pos0.vxy);
+
+                if (key0 > key1) {
+                    uint16_t temp = indices[i];
+                    indices[i] = indices[i - 1];
+                    indices[i - 1] = temp;
+                    swaps++;
+                }
             }
-            for (int i = 0; i < 4; ++i) {
-                model->meshes[mesh_id].vtx_pos_and_size[vert_index + i] = (aligned_position_t) {
-                    .x = vertices[i].x,
-                    .y = vertices[i].y,
-                    .z = vertices[i].z,
-                    .poly_size = vertices[1].tex_id, // second vertex tex_id is polygon size, used for subdiv
-                    .tex_id = verts[0].tex_id // first vertex tex_id is texture index
-                };
-            }
-            vert_index += 4;
+        } while (swaps);
+
+        // loop over each vertex in the sorted list
+        aligned_position_t* uniques = NULL;
+        face_vertex_t* vertex_map = NULL;
+        if (on_stack)  {
+            uniques = mem_stack_alloc(n_verts * sizeof(aligned_position_t), STACK_LEVEL);
+            vertex_map = mem_stack_alloc(n_verts * sizeof(face_vertex_t), STACK_LEVEL);
         }
+        else {
+            uniques = mem_dynamic_alloc(n_verts * sizeof(aligned_position_t), MEM_CAT_MESH, path);
+            vertex_map = mem_dynamic_alloc(n_verts * sizeof(face_vertex_t), MEM_CAT_MESH, path);
+        }
+        size_t unique_count = 0;
+        uint64_t prev_key = 0xFFFFFFFF;
+        size_t quad_start = (n_tris * 3);
+
+        for (size_t i = 0; i < n_verts; ++i) {
+            const int index = indices[i];
+
+            face_vertex_t fv = {0, 0, 0, 0};
+
+            const aligned_position_t pos = {.x = verts[index].x, .y = verts[index].y, .z = verts[index].z, 0};
+            const uint64_t key = ((pos.vz << 32) | pos.vxy);
+
+            if (key != prev_key) {
+                prev_key = key;
+                fv.fetch_new_vertex = 1;
+                uniques[unique_count++] = pos;
+            }
+
+            if (index < (n_tris * 3)) {
+                fv.type = 0;
+                fv.vertex_index = index % 3;
+                fv.face_index = index / 3;
+            }
+            else {
+                fv.type = 1;
+                fv.vertex_index = (index - quad_start) % 4;
+                fv.face_index = (index - quad_start) / 4;
+            }
+            vertex_map[i] = fv;
+        }
+
+        printf("vertex map\n");
+        size_t unique_cursor = 0;
+        for (size_t i = 0; i < n_verts; ++i) {
+            if (vertex_map[i].fetch_new_vertex) ++unique_cursor;
+            const aligned_position_t* unique = &uniques[unique_cursor - 1];
+            printf("%i = {face %i, vtx %i, %s, %s} = {%i, %i, %i} -- {%i, %i, %i}",
+                i,
+                vertex_map[i].face_index,
+                vertex_map[i].vertex_index,
+                vertex_map[i].type?"quad":"tri",
+                vertex_map[i].fetch_new_vertex?"new":"reuse",
+                unique->x, unique->y, unique->z,
+                verts[vertex_map[i].type * (n_tris * 3) + (vertex_map[i].face_index * (3 + vertex_map[i].type)) +  vertex_map[i].vertex_index].x,
+                verts[vertex_map[i].type * (n_tris * 3) + (vertex_map[i].face_index * (3 + vertex_map[i].type)) +  vertex_map[i].vertex_index].y,
+                verts[vertex_map[i].type * (n_tris * 3) + (vertex_map[i].face_index * (3 + vertex_map[i].type)) +  vertex_map[i].vertex_index].z
+            );
+            if (verts[vertex_map[i].type * (n_tris * 3) + (vertex_map[i].face_index * (3 + vertex_map[i].type)) +  vertex_map[i].vertex_index].x != unique->x) {
+                printf(" -- x mismatch");
+            }
+            if (verts[vertex_map[i].type * (n_tris * 3) + (vertex_map[i].face_index * (3 + vertex_map[i].type)) +  vertex_map[i].vertex_index].y != unique->y) {
+                printf(" -- y mismatch");
+            }
+            if (verts[vertex_map[i].type * (n_tris * 3) + (vertex_map[i].face_index * (3 + vertex_map[i].type)) +  vertex_map[i].vertex_index].z != unique->z) {
+                printf(" -- z mismatch");
+            }
+            printf("\n");
+        }
+
+        // if the vertex is different from the previous (or if it's the first vertex), set fetch_new_vertex=1
+        // to reuse the previous vertex's transformation, fetch_new_vertex=0
+        // index can be directly converted into face index and vertex index
+        // have the first entry with fetch_new_vertex=1, then a bunch of fetch_new_vertex=0 that reuse the same vertex, and then fetch_new_vertex=1 once more for the next unique vertex
+
     }
 #ifdef _DEBUG_VERBOSE
     printf("done with model %s\n", path);
