@@ -485,6 +485,10 @@ void renderer_begin_frame(void) {
 		}
 	}
 
+	glStencilMask(0xFF);
+	glClearDepth(1.0);
+	glClear(GL_DEPTH_BUFFER_BIT);
+
 	n_total_triangles = 0;
 }
 
@@ -1212,13 +1216,10 @@ void renderer_set_view(const transform_t* view_transform) {
 }
 
 void renderer_clear_fb(pixel32_t color) {
-	glStencilMask(0xFF);
 	float clear_color0[] = { (float)color.r / 255, (float)color.g / 255, (float)color.b / 255, (float)color.a / 255};
 	float clear_color1[] = { 0.0f, 0.0f, 0.0f, 0.0f};
 	float clear_color2[] = { 0.0f, 0.0f, 0.0f, 0.0f};
 	glClearBufferfv(GL_COLOR, 0, clear_color0);
 	glClearBufferfv(GL_COLOR, 1, clear_color1);
 	glClearBufferfv(GL_COLOR, 2, clear_color2);
-	glClearDepth(1.0);
-	glClear(GL_DEPTH_BUFFER_BIT);
 }
