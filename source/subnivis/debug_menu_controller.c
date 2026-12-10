@@ -32,7 +32,7 @@ void state_update_debug_menu_controller(scalar_t dt) {
         "L2",     "R2",
         "L3",     "R3",
         "SLX",    "SLY",
-        "SRX",    "SRY", "why1", "why2", "why3"
+        "SRX",    "SRY",
     };
 
     char text[48] = {0};
