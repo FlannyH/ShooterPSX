@@ -5,11 +5,13 @@
 #include "helpers.h"
 #include "hardware/dma.h"
 #include "hardware/gpu.h"
+#include "hardware/gpu_poly.h"
 #include "hardware/gte.h"
 #include "hardware/irq.h"
 #include "hardware/timer.h"
 #include "hardware/kernel_b.h"
 #include "hardware/kernel_sys.h"
+#include <psxgpu.h>
 
 void *InterruptCallback(int irq, void (*func)(void)); // todo(irq_handling): desc: switch away from psn00b's irq handling
 
@@ -296,10 +298,81 @@ void renderer_clear_fb(pixel32_t color) {
 }
 
 void renderer_draw_mesh_shaded(mesh_t* mesh, const transform_t* model_transform, int local, int facing_camera) {
-    (void)mesh;
-    (void)model_transform;
-    (void)local;
-    (void)facing_camera;
+    const size_t n_verts = (mesh->n_triangles * 3) + (mesh->n_quads * 4);
+    int vertices_ready = 0;
+    int vertex_map_cursor = 0;
+    int unique_gte_cursor = 0;
+    int unique_store_cursor = 0;
+    int first_time = 1;
+
+    gpu_vertex_t vec = {0};
+    int z = 0;
+
+    // transform the 3d geometry
+    for (size_t i = 0; i < n_verts; ++i) {
+        // get the vertex pipeline going first, then we can read from it
+        if (!first_time) {
+            // otherwise store transformed vertices to outputs
+            switch (unique_store_cursor % 3) {
+                case 0: GTE_DATA_GET_PTR(GTE_DATA_SXY0, &vec, 0); GTE_DATA_GET_PTR(GTE_DATA_SZ0, &z, 0); break;
+                case 1: GTE_DATA_GET_PTR(GTE_DATA_SXY1, &vec, 0); GTE_DATA_GET_PTR(GTE_DATA_SZ1, &z, 0); break;
+                case 2: GTE_DATA_GET_PTR(GTE_DATA_SXY2, &vec, 0); GTE_DATA_GET_PTR(GTE_DATA_SZ2, &z, 0); break;
+            }
+            ++unique_store_cursor;
+            --vertices_ready;
+        }
+
+        if (vertices_ready == 0) {
+            GTE_DATA_SET_PTR(GTE_DATA_VXY0, &mesh->uniques[unique_gte_cursor].vxy, 0);
+            GTE_DATA_SET_PTR(GTE_DATA_VZ0, &mesh->uniques[unique_gte_cursor].vz, 4);
+            GTE_DATA_SET_PTR(GTE_DATA_VXY1, &mesh->uniques[unique_gte_cursor].vxy, 8);
+            GTE_DATA_SET_PTR(GTE_DATA_VZ1, &mesh->uniques[unique_gte_cursor].vz, 12);
+            GTE_DATA_SET_PTR(GTE_DATA_VXY2, &mesh->uniques[unique_gte_cursor].vxy, 16);
+            GTE_DATA_SET_PTR(GTE_DATA_VZ2, &mesh->uniques[unique_gte_cursor].vz, 20);
+            GTE_COMMAND_N(GTE_RTPT);
+            unique_gte_cursor += 3;
+            vertices_ready += 3;
+        }
+
+        while (!first_time && mesh->vertex_map[vertex_map_cursor].fetch_new_vertex == 0) {
+            if (mesh->vertex_map[vertex_map_cursor].type == 0) { // triangle
+                switch (mesh->vertex_map[vertex_map_cursor].vertex_index) { // position
+                    case 0: mesh->cmd_triangles[ord_tbl_to_fill][mesh->vertex_map[vertex_map_cursor].face_index].position0 = vec; break;
+                    case 1: mesh->cmd_triangles[ord_tbl_to_fill][mesh->vertex_map[vertex_map_cursor].face_index].position1 = vec; break;
+                    case 2: mesh->cmd_triangles[ord_tbl_to_fill][mesh->vertex_map[vertex_map_cursor].face_index].position2 = vec; break;
+                    case 3: break;
+                }
+                mesh->cmd_triangles[ord_tbl_to_fill][mesh->vertex_map[vertex_map_cursor].face_index].uv2.sum_z = z;
+            }
+            else { // quad
+                switch (mesh->vertex_map[vertex_map_cursor].vertex_index) { // position
+                    case 0: mesh->cmd_quads[ord_tbl_to_fill][mesh->vertex_map[vertex_map_cursor].face_index].position0 = vec; break;
+                    case 1: mesh->cmd_quads[ord_tbl_to_fill][mesh->vertex_map[vertex_map_cursor].face_index].position1 = vec; break;
+                    case 2: mesh->cmd_quads[ord_tbl_to_fill][mesh->vertex_map[vertex_map_cursor].face_index].position2 = vec; break;
+                    case 3: mesh->cmd_quads[ord_tbl_to_fill][mesh->vertex_map[vertex_map_cursor].face_index].position3 = vec; break;
+                }
+                mesh->cmd_quads[ord_tbl_to_fill][mesh->vertex_map[vertex_map_cursor].face_index].uv2.sum_z = z;
+            }
+        }
+
+        first_time = 0;
+    }
+
+    // add the geometry to the command list
+    for (size_t i = 0; i < mesh->n_triangles; ++i) {
+        const int depth = mesh->cmd_triangles[ord_tbl_to_fill][i].uv2.sum_z / 3;
+        const int biased_depth = depth + depth_bias;
+        if (biased_depth <= 0 || biased_depth >= ORD_TBL_LENGTH) continue;
+        mesh->cmd_triangles[ord_tbl_to_fill][i].header.next = ord_tbl[ord_tbl_to_fill][biased_depth].next;
+        ord_tbl[ord_tbl_to_fill][biased_depth].next = (uint32_t)&mesh->cmd_triangles[ord_tbl_to_fill][i].header;
+    }
+    for (size_t i = 0; i < mesh->n_quads; ++i) {
+        const int depth = mesh->cmd_quads[ord_tbl_to_fill][i].uv2.sum_z / 4;
+        const int biased_depth = depth + depth_bias;
+        if (biased_depth <= 0 || biased_depth >= ORD_TBL_LENGTH) continue;
+        mesh->cmd_quads[ord_tbl_to_fill][i].header.next = ord_tbl[ord_tbl_to_fill][biased_depth].next;
+        ord_tbl[ord_tbl_to_fill][biased_depth].next = (uint32_t)&mesh->cmd_quads[ord_tbl_to_fill][i].header;
+    }
 }
 
 void renderer_draw_2d_quad(vec2_t tl, vec2_t tr, vec2_t bl, vec2_t br, vec2_t uv_tl, vec2_t uv_br, pixel32_t color, int depth, int texture_id, texture_category_t category) {
@@ -337,7 +410,7 @@ void renderer_draw_2d_quad(vec2_t tl, vec2_t tr, vec2_t bl, vec2_t br, vec2_t uv
     quad[4] = as_u32(&(gpu_vertex_t){tr.x / ONE, tr.y / ONE});
     quad[5] = as_u32(&(gpu_uv_t){.u = (uv_br.x / ONE) + entry->pool_offset_u, .v = (uv_tl.y / ONE) + entry->pool_offset_v, .page = entry->tpage});
     quad[6] = as_u32(&(gpu_vertex_t){bl.x / ONE, bl.y / ONE});
-    quad[7] = as_u32(&(gpu_uv_t){.u = (uv_tl.x / ONE) + entry->pool_offset_u, .v = (uv_br.y / ONE) + entry->pool_offset_v});
+    quad[7] = as_u32(&(gpu_uv_t){.u = (uv_tl.x / ONE) + entry->pool_offset_u, .v = (uv_br.y / ONE) + entry->pool_offset_v, .sum_z = 0});
     quad[8] = as_u32(&(gpu_vertex_t){br.x / ONE, br.y / ONE});
     quad[9] = as_u32(&(gpu_uv_t){.u = (uv_br.x / ONE) + entry->pool_offset_u, .v = (uv_br.y / ONE) + entry->pool_offset_v});
     ord_tbl[ord_tbl_to_fill][biased_depth] = (gpu_packet_t) {

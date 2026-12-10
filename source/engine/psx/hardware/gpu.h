@@ -110,6 +110,8 @@ typedef struct {
     union {
         uint16_t clut; // for vertex 0
         uint16_t page; // for vertex 1
+        uint16_t sum_z; // for vertex 2
+        uint16_t pad; // for vertex 3
     };
 } gpu_uv_t;
 

@@ -109,7 +109,8 @@ typedef struct {
 } collision_triangle_3d_t;
 
 #ifdef _PSX
-#include <psxgpu.h>
+#include "psx/hardware/gpu_poly.h"
+#include "psx/mesh.h"
 
 typedef struct {
     union {
@@ -128,9 +129,10 @@ typedef struct {
 typedef struct {
     uint16_t n_triangles;
     uint16_t n_quads;
-    POLY_GT3* tex_tris[2]; // double buffered
-    POLY_GT4* tex_quads[2]; // double buffered
-    aligned_position_t* vtx_pos_and_size;
+    gpu_triangle_shaded_textured_t* cmd_triangles[2];
+    gpu_quad_shaded_textured_t* cmd_quads[2];
+    aligned_position_t* uniques;
+    face_vertex_t* vertex_map;
     aabb_t bounds;
     uint32_t name_hash;
     char* name;

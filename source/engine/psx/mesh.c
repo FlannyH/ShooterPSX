@@ -1,5 +1,6 @@
 #include "mesh.h"
 #include "renderer.h"
+#include "hardware/gpu_poly.h"
 #include "../mesh.h"
 #include "../renderer.h"
 #include "../memory.h"
@@ -10,8 +11,8 @@
 #include <stdlib.h>
 #include <stdio.h>
 
-void precompute_tex_triangle(POLY_GT3* prim, const vertex_3d_t* vertices, texture_category_t tex_category);
-void precompute_tex_quad(POLY_GT4* prim, const vertex_3d_t* vertices, texture_category_t tex_category);
+void precompute_tex_triangle(gpu_triangle_shaded_textured_t* cmd, const vertex_3d_t* vertices, texture_category_t tex_category);
+void precompute_tex_quad(gpu_quad_shaded_textured_t* cmd, const vertex_3d_t* vertices, texture_category_t tex_category);
 
 model_t* model_load(const char* path, int on_stack, stack_t stack, texture_category_t tex_category, int optimize_for_single_render_per_frame) {
     // Read the file and store it in the temporary stack
@@ -81,29 +82,39 @@ model_t* model_load(const char* path, int on_stack, stack_t stack, texture_categ
         model->meshes[mesh_id].optimized_for_single_render_per_frame = optimize_for_single_render_per_frame;
 
         // Pre-allocate the GPU primitive buffers - let's hope this fits!
+        const size_t triangle_length = sizeof(gpu_triangle_shaded_textured_t);
+        const size_t quad_length = sizeof(gpu_quad_shaded_textured_t);
         const size_t n_tris = model->meshes[mesh_id].n_triangles;
         const size_t n_quads = model->meshes[mesh_id].n_quads;
         const size_t n_verts = (n_tris * 3) + (n_quads * 4);
-        const size_t triangle_length = 9; // 3x color position uv
-        const size_t quad_length = 12; // 4x color position uv
 
         if (on_stack) {
             for (int i = 0; i < 2; ++i) {
-                model->meshes[mesh_id].tex_tris[i] = mem_stack_alloc(n_tris * triangle_length, stack);
-                model->meshes[mesh_id].tex_quads[i] = mem_stack_alloc(n_quads * quad_length, stack);
+                model->meshes[mesh_id].cmd_triangles[i] = mem_stack_alloc(n_tris * triangle_length, stack);
+                model->meshes[mesh_id].cmd_quads[i] = mem_stack_alloc(n_quads * quad_length, stack);
             }
-            model->meshes[mesh_id].vtx_pos_and_size = mem_stack_alloc(n_verts * sizeof(aligned_position_t), stack);
         }
         else {
             for (int i = 0; i < 2; ++i) {
-                model->meshes[mesh_id].tex_tris[i] = mem_dynamic_alloc(n_tris * sizeof(POLY_GT3), MEM_CAT_MESH, path);
-                model->meshes[mesh_id].tex_quads[i] = mem_dynamic_alloc(n_quads * sizeof(POLY_GT4), MEM_CAT_MESH, path);
+                model->meshes[mesh_id].cmd_triangles[i] = mem_dynamic_alloc(n_tris * triangle_length, MEM_CAT_MESH, path);
+                model->meshes[mesh_id].cmd_quads[i] = mem_dynamic_alloc(n_quads * quad_length, MEM_CAT_MESH, path);
             }
-            model->meshes[mesh_id].vtx_pos_and_size = mem_dynamic_alloc(n_verts * sizeof(aligned_position_t), MEM_CAT_MESH, path);
         }
 
-        // Find unique vertices to save on GTE transformations later
         const vertex_3d_t* verts = &vertex_data[mesh_descriptions[mesh_id].vertex_start];
+
+        // precompute gpu commands
+        size_t vtx_cursor = 0;
+        for (size_t i = 0; i < n_tris; ++i) {
+            precompute_tex_triangle(&model->meshes[mesh_id].cmd_triangles[0][i], &verts[vtx_cursor], tex_category);
+            precompute_tex_triangle(&model->meshes[mesh_id].cmd_triangles[1][i], &verts[vtx_cursor], tex_category);
+            vtx_cursor += 3;
+        }
+        for (size_t i = 0; i < n_quads; ++i) {
+            precompute_tex_quad(&model->meshes[mesh_id].cmd_quads[0][i], &verts[vtx_cursor], tex_category);
+            precompute_tex_quad(&model->meshes[mesh_id].cmd_quads[1][i], &verts[vtx_cursor], tex_category);
+            vtx_cursor += 4;
+        }
 
         // sort vertices by their position
         uint16_t* indices = mem_stack_alloc(n_verts * sizeof(uint16_t), STACK_TEMP);
@@ -129,15 +140,13 @@ model_t* model_load(const char* path, int on_stack, stack_t stack, texture_categ
         } while (swaps);
 
         // loop over each vertex in the sorted list
-        aligned_position_t* uniques = NULL;
-        face_vertex_t* vertex_map = NULL;
         if (on_stack)  {
-            uniques = mem_stack_alloc(n_verts * sizeof(aligned_position_t), STACK_LEVEL);
-            vertex_map = mem_stack_alloc(n_verts * sizeof(face_vertex_t), STACK_LEVEL);
+            model->meshes[mesh_id].uniques = mem_stack_alloc(n_verts * sizeof(aligned_position_t), STACK_LEVEL);
+            model->meshes[mesh_id].vertex_map = mem_stack_alloc(n_verts * sizeof(face_vertex_t), STACK_LEVEL);
         }
         else {
-            uniques = mem_dynamic_alloc(n_verts * sizeof(aligned_position_t), MEM_CAT_MESH, path);
-            vertex_map = mem_dynamic_alloc(n_verts * sizeof(face_vertex_t), MEM_CAT_MESH, path);
+            model->meshes[mesh_id].uniques = mem_dynamic_alloc(n_verts * sizeof(aligned_position_t), MEM_CAT_MESH, path);
+            model->meshes[mesh_id].vertex_map = mem_dynamic_alloc(n_verts * sizeof(face_vertex_t), MEM_CAT_MESH, path);
         }
         size_t unique_count = 0;
         uint64_t prev_key = 0xFFFFFFFF;
@@ -149,12 +158,12 @@ model_t* model_load(const char* path, int on_stack, stack_t stack, texture_categ
             face_vertex_t fv = {0, 0, 0, 0};
 
             const aligned_position_t pos = {.x = verts[index].x, .y = verts[index].y, .z = verts[index].z, 0};
-            const uint64_t key = ((pos.vz << 32) | pos.vxy);
+            const uint64_t key = (((uint64_t)pos.vz << 32) | pos.vxy);
 
             if (key != prev_key) {
                 prev_key = key;
                 fv.fetch_new_vertex = 1;
-                uniques[unique_count++] = pos;
+                model->meshes[mesh_id].uniques[unique_count++] = pos;
             }
 
             if (index < (n_tris * 3)) {
@@ -167,42 +176,8 @@ model_t* model_load(const char* path, int on_stack, stack_t stack, texture_categ
                 fv.vertex_index = (index - quad_start) % 4;
                 fv.face_index = (index - quad_start) / 4;
             }
-            vertex_map[i] = fv;
+            model->meshes[mesh_id].vertex_map[i] = fv;
         }
-
-        printf("vertex map\n");
-        size_t unique_cursor = 0;
-        for (size_t i = 0; i < n_verts; ++i) {
-            if (vertex_map[i].fetch_new_vertex) ++unique_cursor;
-            const aligned_position_t* unique = &uniques[unique_cursor - 1];
-            printf("%i = {face %i, vtx %i, %s, %s} = {%i, %i, %i} -- {%i, %i, %i}",
-                i,
-                vertex_map[i].face_index,
-                vertex_map[i].vertex_index,
-                vertex_map[i].type?"quad":"tri",
-                vertex_map[i].fetch_new_vertex?"new":"reuse",
-                unique->x, unique->y, unique->z,
-                verts[vertex_map[i].type * (n_tris * 3) + (vertex_map[i].face_index * (3 + vertex_map[i].type)) +  vertex_map[i].vertex_index].x,
-                verts[vertex_map[i].type * (n_tris * 3) + (vertex_map[i].face_index * (3 + vertex_map[i].type)) +  vertex_map[i].vertex_index].y,
-                verts[vertex_map[i].type * (n_tris * 3) + (vertex_map[i].face_index * (3 + vertex_map[i].type)) +  vertex_map[i].vertex_index].z
-            );
-            if (verts[vertex_map[i].type * (n_tris * 3) + (vertex_map[i].face_index * (3 + vertex_map[i].type)) +  vertex_map[i].vertex_index].x != unique->x) {
-                printf(" -- x mismatch");
-            }
-            if (verts[vertex_map[i].type * (n_tris * 3) + (vertex_map[i].face_index * (3 + vertex_map[i].type)) +  vertex_map[i].vertex_index].y != unique->y) {
-                printf(" -- y mismatch");
-            }
-            if (verts[vertex_map[i].type * (n_tris * 3) + (vertex_map[i].face_index * (3 + vertex_map[i].type)) +  vertex_map[i].vertex_index].z != unique->z) {
-                printf(" -- z mismatch");
-            }
-            printf("\n");
-        }
-
-        // if the vertex is different from the previous (or if it's the first vertex), set fetch_new_vertex=1
-        // to reuse the previous vertex's transformation, fetch_new_vertex=0
-        // index can be directly converted into face index and vertex index
-        // have the first entry with fetch_new_vertex=1, then a bunch of fetch_new_vertex=0 that reuse the same vertex, and then fetch_new_vertex=1 once more for the next unique vertex
-
     }
 #ifdef _DEBUG_VERBOSE
     printf("done with model %s\n", path);
@@ -217,47 +192,58 @@ model_t* model_load_collision_debug(const char* path, int on_stack, stack_t stac
     return NULL; // unimplemented on PS1
 }
 
-void precompute_tex_triangle(POLY_GT3* prim, const vertex_3d_t* vertices, texture_category_t tex_category) {
+void precompute_tex_triangle(gpu_triangle_shaded_textured_t* cmd, const vertex_3d_t* vertices, texture_category_t tex_category) {
     const vertex_3d_t v0 = vertices[0];
     const vertex_3d_t v1 = vertices[1];
     const vertex_3d_t v2 = vertices[2];
     const texture_entry_t* entry = renderer_get_texture_entry(tex_category, (int)v0.tex_id);
-
-    setPolyGT3(prim);
-    setRGB0(prim, v0.r >> 1, v0.g >> 1, v0.b >> 1);
-    setRGB1(prim, v1.r >> 1, v1.g >> 1, v1.b >> 1);
-    setRGB2(prim, v2.r >> 1, v2.g >> 1, v2.b >> 1);
-
-    setUV3(prim,
-        (v0.u + entry->pool_offset_u), (v0.v + entry->pool_offset_v),
-        (v1.u + entry->pool_offset_u), (v1.v + entry->pool_offset_v),
-        (v2.u + entry->pool_offset_u), (v2.v + entry->pool_offset_v)
-    );
-
-    prim->clut = entry->clut; // note: when rendering, offset the Y coordinate by clut_fade for the distance fog effect
-    prim->tpage = entry->tpage;
+    cmd->header.next = 0x00FFFFFF;
+    cmd->header.length = 9;
+    cmd->command_color0 = (gpu_cmd_gp0_polygon_t){
+        .color               = (color24_t){v0.r >> 1, v0.g >> 1, v0.b >> 1},
+        .ignore_vertex_color = 0,
+        .semi_transparent    = 0,
+        .textured            = 1,
+        .quad                = 0,
+        .gouraud_shaded      = 1,
+        .gp0_type            = GPU_CMD_GP0_POLY,
+    };
+    cmd->color1 = (color24_x8_t){v1.r >> 1, v1.g >> 1, v1.b >> 1};
+    cmd->color2 = (color24_x8_t){v2.r >> 1, v2.g >> 1, v2.b >> 1};
+    cmd->position0 = (gpu_vertex_t){0, 0};
+    cmd->position1 = (gpu_vertex_t){0, 0};
+    cmd->position2 = (gpu_vertex_t){0, 0};
+    cmd->uv0 = (gpu_uv_t){.u = (v0.u + entry->pool_offset_u), .v = (v0.v + entry->pool_offset_v), .clut = entry->clut};
+    cmd->uv1 = (gpu_uv_t){.u = (v1.u + entry->pool_offset_u), .v = (v1.v + entry->pool_offset_v), .page = entry->tpage};
+    cmd->uv2 = (gpu_uv_t){.u = (v2.u + entry->pool_offset_u), .v = (v2.v + entry->pool_offset_v), .sum_z = 0};
 }
 
-void precompute_tex_quad(POLY_GT4* prim, const vertex_3d_t* vertices, texture_category_t tex_category) {
+void precompute_tex_quad(gpu_quad_shaded_textured_t* cmd, const vertex_3d_t* vertices, texture_category_t tex_category) {
     const vertex_3d_t v0 = vertices[0];
     const vertex_3d_t v1 = vertices[1];
     const vertex_3d_t v2 = vertices[2];
     const vertex_3d_t v3 = vertices[3];
     const texture_entry_t* entry = renderer_get_texture_entry(tex_category, (int)v0.tex_id);
-
-    setPolyGT4(prim);
-    setRGB0(prim, v0.r >> 1, v0.g >> 1, v0.b >> 1);
-    setRGB1(prim, v1.r >> 1, v1.g >> 1, v1.b >> 1);
-    setRGB2(prim, v2.r >> 1, v2.g >> 1, v2.b >> 1);
-    setRGB3(prim, v3.r >> 1, v3.g >> 1, v3.b >> 1);
-
-    setUV4(prim,
-        (v0.u + entry->pool_offset_u), (v0.v + entry->pool_offset_v),
-        (v1.u + entry->pool_offset_u), (v1.v + entry->pool_offset_v),
-        (v2.u + entry->pool_offset_u), (v2.v + entry->pool_offset_v),
-        (v3.u + entry->pool_offset_u), (v3.v + entry->pool_offset_v)
-    );
-
-    prim->clut = entry->clut; // note: when rendering, offset the Y coordinate by clut_fade for the distance fog effect
-    prim->tpage = entry->tpage;
+    cmd->header.next = 0x00FFFFFF;
+    cmd->header.length = 12;
+    cmd->command_color0 = (gpu_cmd_gp0_polygon_t){
+        .color               = (color24_t){v0.r >> 1, v0.g >> 1, v0.b >> 1},
+        .ignore_vertex_color = 0,
+        .semi_transparent    = 0,
+        .textured            = 1,
+        .quad                = 1,
+        .gouraud_shaded      = 1,
+        .gp0_type            = GPU_CMD_GP0_POLY
+    };
+    cmd->color1 = (color24_x8_t){v1.r >> 1, v1.g >> 1, v1.b >> 1};
+    cmd->color2 = (color24_x8_t){v2.r >> 1, v2.g >> 1, v2.b >> 1};
+    cmd->color3 = (color24_x8_t){v3.r >> 1, v3.g >> 1, v3.b >> 1};
+    cmd->position0 = (gpu_vertex_t){0, 0};
+    cmd->position1 = (gpu_vertex_t){0, 0};
+    cmd->position2 = (gpu_vertex_t){0, 0};
+    cmd->position3 = (gpu_vertex_t){0, 0};
+    cmd->uv0 = (gpu_uv_t){.u = (v0.u + entry->pool_offset_u), .v = (v0.v + entry->pool_offset_v), .clut = entry->clut};
+    cmd->uv1 = (gpu_uv_t){.u = (v1.u + entry->pool_offset_u), .v = (v1.v + entry->pool_offset_v), .page = entry->tpage};
+    cmd->uv2 = (gpu_uv_t){.u = (v2.u + entry->pool_offset_u), .v = (v2.v + entry->pool_offset_v), .sum_z = 0};
+    cmd->uv3 = (gpu_uv_t){.u = (v3.u + entry->pool_offset_u), .v = (v3.v + entry->pool_offset_v), .pad = 0};
 }

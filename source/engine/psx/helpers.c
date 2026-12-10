@@ -76,7 +76,7 @@ void set_video_output(int16_t new_res_x, int16_t new_res_y, int set_pal) {
         .tex_page =
             {
                 .enable_dither          = 1,
-                .draw_to_display_buffer = 0,
+                .draw_to_display_area = 0,
             },
         .attribute_type = CMD_ATTRIBUTE_TEX_PAGE,
         .gp0_type       = GPU_CMD_GP0_ENV,
